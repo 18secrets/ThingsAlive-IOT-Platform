@@ -582,14 +582,11 @@ export const EquipmentBindingsModal: React.FC<EquipmentBindingsModalProps> = ({
                               </span>
                             </div>
                           </div>
-                          {!!activation?.blockersAtActivation.length && (
-                            <ul className="space-y-0.5">
-                              {activation.blockersAtActivation.map((b, i) => (
-                                <li key={i} className="text-xs text-amber-700 dark:text-amber-400">{blockerLabel(b, t)}</li>
-                              ))}
-                            </ul>
-                          )}
-                          {!state && !!recommendation?.blockedBy.length && (
+                          {/* What stops it now, whatever its state. The card showed the blockers
+                              recorded when it was activated, so a scenario turned on before its
+                              logger was fitted said "No device fitted" for good (TC_295); that
+                              record is the activation history's, not this card's. */}
+                          {state !== 'deactivated' && !!recommendation?.blockedBy.length && (
                             <ul className="space-y-0.5">
                               {recommendation.blockedBy.map((b, i) => (
                                 <li key={i} className="text-xs text-amber-700 dark:text-amber-400">{blockerLabel(b, t)}</li>

@@ -190,8 +190,14 @@ export class CatalogImportValidatorService {
       // batch rather than asking for a re-upload, and a second call has to see every
       // row fresh, not just the ones still 'parsed' from the first call. A shape
       // rejection from the parser (QIMP1) is not reset — that row was never a
-      // candidate for this pass either time.
-      await rowRepo.update({ batchId, status: In(['valid', 'invalid']) }, { status: 'parsed', message: null });
+      // candidate for this pass either time. It used to be: both passes write
+      // `invalid`, and this reset took the parser's too, so a machine type row with no
+      // name came back valid and was applied (TC_287). The flag says whose refusal it
+      // was, and the database refuses to move a parser's refusal off `invalid`.
+      await rowRepo.update(
+        { batchId, status: In(['valid', 'invalid']), rejectedAtParse: false },
+        { status: 'parsed', message: null },
+      );
       const rows = await rowRepo.find({ where: { batchId } });
       const candidates = rows.filter((r) => r.status === 'parsed');
       const live = (r: CatalogImportRow) => r.status === 'parsed';

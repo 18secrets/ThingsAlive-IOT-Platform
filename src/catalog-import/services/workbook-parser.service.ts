@@ -25,6 +25,7 @@ interface StagedRow {
   payload: Record<string, unknown>;
   status: CatalogImportRowStatus;
   message: string | null;
+  rejectedAtParse: boolean;
 }
 
 /**
@@ -154,6 +155,7 @@ export class WorkbookParserService {
           message: missing.length
             ? `${schema.sheet} row ${rowNumber}: missing required value for "${missing.join('", "')}"`
             : null,
+          rejectedAtParse: missing.length > 0,
         });
       }
     }
