@@ -207,6 +207,60 @@ export class AssistantProposalService {
   }
 }
 
+/**
+ * The fields a person names after a machine's name in one line ("RT Unit 001, type QA-BLK
+ * Excavator, site PUNE"), by the word they use, and the argument each belongs in.
+ */
+const FOLDED_FIELDS: { words: RegExp; arg: string; label: string }[] = [
+  { words: /^(machine\s+type|type|class)\b/i, arg: 'classSlug', label: 'the machine type' },
+  { words: /^site\b/i, arg: 'siteCode', label: 'the site' },
+  { words: /^(serial(\s+(no\.?|number))?|s\/n)(\s|:|=|$)/i, arg: 'serialNumber', label: 'the serial number' },
+  { words: /^model(\s+number)?\b/i, arg: 'modelNumber', label: 'the model' },
+  { words: /^(make|manufacturer|brand)\b/i, arg: 'manufacturer', label: 'the manufacturer' },
+  { words: /^tier\b/i, arg: 'tier', label: 'the tier' },
+  { words: /^commissioned\b/i, arg: 'commissionedAt', label: 'the commissioning date' },
+  { words: /^service(\s+interval)?\b/i, arg: 'serviceIntervalHours', label: 'the service interval' },
+  { words: /^code\b/i, arg: 'code', label: 'the code' },
+];
+
+/**
+ * A machine name with the next field folded into it, cut back to the name (TC_283).
+ *
+ * Asked for several machines in one line, the model now and then took the clause after a
+ * name into it: one machine in three was saved as "RT Unit 001, type QA-BLK Excavator".
+ * Trimming the trailing comma (27 Nov) did not reach it. A part after a comma or
+ * semicolon that starts with a field's word, or is the chosen type's name, is that field,
+ * not the name, so the name stops before it.
+ *
+ * Cut only when the field is also given in its own argument. When it is not, cutting would
+ * lose it, so the proposal is refused and the model hears which argument to fill.
+ */
+function unfoldName(name: string, args: Record<string, unknown>, typeName: string | null): string {
+  const given = (arg: string) => args[arg] !== undefined && args[arg] !== null && String(args[arg]).trim() !== '';
+  const typeWords = [typeName, typeof args.classSlug === 'string' ? args.classSlug : null]
+    .filter((v): v is string => !!v && !!v.trim()).map((v) => v.trim().toLowerCase());
+
+  // Cut at the separator itself, so what is kept is the name exactly as written.
+  const separators = [...name.matchAll(/\s*[,;]\s*/g)];
+  for (let i = 0; i < separators.length; i += 1) {
+    const sep = separators[i];
+    const start = sep.index! + sep[0].length;
+    const part = name.slice(start, separators[i + 1]?.index ?? name.length).trim();
+    const field = FOLDED_FIELDS.find((f) => f.words.test(part))
+      ?? (typeWords.includes(part.toLowerCase()) ? FOLDED_FIELDS[0] : undefined);
+    if (!field) continue;
+    if (!given(field.arg)) {
+      throw new BadRequestException(
+        `name "${name}" also holds ${field.label} ("${part}"). Put it in ${field.arg} and give the name alone.`,
+      );
+    }
+    const kept = name.slice(0, sep.index).replace(/[\s,;:]+$/, '');
+    if (!kept) throw new BadRequestException('name is required.');
+    return kept;
+  }
+  return name;
+}
+
 /** The model's arguments, checked and reduced to the payload, with the sentence a person approves. */
 function shape(
   kind: ProposalKind, args: Record<string, unknown>, typeName: string | null = null,
@@ -241,7 +295,7 @@ function shape(
     case 'create_equipment': {
       const code = need('code', 64);
       if (!EQUIPMENT_CODE.test(code)) throw new BadRequestException(`Machine code "${code}" is not valid: letters, digits, dots, hyphens or underscores.`);
-      const name = nameOf();
+      const name = unfoldName(nameOf(), args, typeName);
       const siteCode = text('siteCode', 40);
       const tier = text('tier', 16);
       if (tier && !SERVICE_TIERS.includes(tier as ServiceTier)) {

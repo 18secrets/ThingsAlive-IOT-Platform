@@ -117,6 +117,18 @@ export class CatalogImportApplyService {
           );
         }
       }
+      // A refused class row with its slug blank names no class, so nothing above can say
+      // which rows were its. They are somebody's: the import screen already blocks any
+      // batch with a refused class row, and this is the same rule where it cannot be
+      // got round.
+      const unnamed = invalidRows.filter((r) => r.sheet === 'equipment_class'
+        && !(typeof r.payload.slug === 'string' && r.payload.slug));
+      if (unnamed.length && validRows.some((r) => r.sheet !== 'sensor_capability')) {
+        throw new BadRequestException(
+          `The machine type row ${unnamed.map((r) => r.rowNumber).join(', ')} was rejected and names no slug, so its `
+          + 'rows cannot be told apart from the rest. Fix the machine type row and import the file again.',
+        );
+      }
 
       const bySlug = new Map<string, CatalogImportRow[]>();
       for (const r of validRows) {

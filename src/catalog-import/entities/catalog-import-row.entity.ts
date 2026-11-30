@@ -36,6 +36,14 @@ export class CatalogImportRow {
   @Column({ type: 'text', nullable: true })
   message: string | null;
 
+  /**
+   * Refused by the parser (a required cell blank), not by the validator. A re-validation
+   * starts every other row fresh; this one stays `invalid`, and the database refuses any
+   * other status but `skipped` (1766600000000-ParseRejectedImportRows, TC_287).
+   */
+  @Column({ name: 'rejected_at_parse', type: 'boolean', default: false })
+  rejectedAtParse: boolean;
+
   /** What it resolved to, once applied. */
   @Column({ name: 'target_ref', type: 'text', nullable: true })
   targetRef: string | null;
