@@ -831,6 +831,32 @@ had none. `src/machine-health/health-score.ts`.
 - Bands-only was set aside because the guide's field is a number; risk-only because a
   machine with an open critical alert and no prediction would score 100.
 
+## D64 — Dev keeps two months of telemetry; D14's 90 days stays the default
+
+On 30 November Dev's 10 GB Postgres volume filled and the database stopped. The archive
+pass (D14) was never switched on there, so every monthly partition since April was still
+in place, and November's alone was 4.3 GB. The volume was grown to 30 GB; this is the
+part that keeps it from filling again.
+
+- **The hot window is a setting, D14's 90 days unless set.** `TELEMETRY_HOT_DAYS` on the
+  scheduler service. Dev sets 60: the current and previous month stay, older months are
+  archived to Parquet and dropped exactly as D14 describes. Production is unchanged until
+  someone decides otherwise and records it here.
+- **Late arrivals stop being revisable sooner where it is set.** D14.4's revision
+  boundary moves with the window: on Dev an outcome older than ~60 days is final. That is
+  acceptable on Dev and is the reason this is not simply D14 rewritten.
+- **Raw motor logger readings get a window of their own.** `motor_sensor_records` is not
+  partitioned and holds one row per reading; `MOTOR_RECORDS_RETENTION_DAYS` (unset: kept
+  indefinitely) deletes placed readings older than it, daily, in batches. No archive: the
+  one-minute telemetry written from them is the record D14 archives. The motor logger
+  reports (quality, daily totals, CSV) read raw readings, so a range older than the window
+  comes back empty.
+- **The rules are in the database.** `prune_motor_sensor_records` never deletes a reading
+  the motor job has not placed (the job's queue exists nowhere else), refuses a cutoff
+  under 31 days, and is the only way `ta_app` can remove a row. Both settings refuse a
+  value under 31 days instead of clamping it: "6" meant as "60" fails loudly and deletes
+  nothing.
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.
