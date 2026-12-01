@@ -59,7 +59,24 @@ export interface SheetColumn {
   boolean?: boolean;
   /** The template version that introduced the column. Absent means v3 or earlier. */
   since?: TemplateVersion;
+  /** What the importer will refuse in this column, said in the downloaded workbook. */
+  rule?: ColumnRule;
 }
+
+/**
+ * A column's rule as the person filling the template sees it: a note on the header and
+ * a prompt on the cells, and for a number, Excel's own check, so the wrong value is
+ * stopped as it is typed rather than refused after upload. The importer still judges
+ * every row (catalog-import-validator.service.ts); this only says the same thing sooner.
+ */
+export interface ColumnRule {
+  /** At most 255 characters: Excel's limit for a cell prompt. */
+  text: string;
+  /** `wholeAbove0`: a whole number above 0. `number`: any number. Absent: prompt only. */
+  excel?: 'wholeAbove0' | 'number';
+}
+
+const OEM_NUMBER: ColumnRule = { text: 'Optional. A number, such as 12.5; words are refused. Leave blank if not known.', excel: 'number' };
 
 export interface SheetSchema {
   sheet: string;
@@ -93,29 +110,39 @@ export const CONTENT_SHEETS: SheetSchema[] = [
     sheet: 'equipment_class',
     entityKind: 'equipment_class',
     columns: [
-      { name: 'slug', requiredCell: true },
-      { name: 'name', requiredCell: true },
+      {
+        name: 'slug', requiredCell: true,
+        rule: {
+          text: 'Required. A new machine type: lowercase letters and digits joined by single hyphens, '
+            + 'such as diesel-generator. No spaces, capitals or underscores. It never changes once made. '
+            + 'An existing type keeps its own slug.',
+        },
+      },
+      { name: 'name', requiredCell: true, rule: { text: 'Required. The name people see. A row with no name is refused.' } },
       { name: 'description', requiredCell: false },
       { name: 'category', requiredCell: false },
-      { name: 'service_interval_hours', requiredCell: false },
+      {
+        name: 'service_interval_hours', requiredCell: false,
+        rule: { text: 'Optional. A whole number of hours above 0, such as 250. Not 0, a negative, a decimal or words. Leave blank for none.', excel: 'wholeAbove0' },
+      },
       // OEM figures (v5). The example leaves them blank on purpose: a template that
       // ships a nominal teaches people to copy it, and a nominal is the OEM's number.
-      { name: 'nominal_fuel_per_hour', requiredCell: false, since: 'v5' },
+      { name: 'nominal_fuel_per_hour', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
       { name: 'nominal_fuel_unit', requiredCell: false, since: 'v5' },
-      { name: 'idle_breakdown_threshold_minutes', requiredCell: false, since: 'v5' },
+      { name: 'idle_breakdown_threshold_minutes', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
       { name: 'running_signal', requiredCell: false, since: 'v5' },
-      { name: 'running_idle_bound', requiredCell: false, since: 'v5' },
+      { name: 'running_idle_bound', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
       { name: 'availability_signal', requiredCell: false, since: 'v5' },
       // Cold-start fuel figures (fuel test report FU-3/FU-5), blank in the example for the
       // nominal's reason. Optional v5 columns rather than a v6: nothing earlier changes
       // meaning, and a workbook without them loads exactly as before.
       { name: 'nominal_fuel_source', requiredCell: false, since: 'v5' },
-      { name: 'rated_power_kw', requiredCell: false, since: 'v5' },
-      { name: 'working_load_pct', requiredCell: false, since: 'v5' },
-      { name: 'bsfc_g_per_kwh', requiredCell: false, since: 'v5' },
+      { name: 'rated_power_kw', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
+      { name: 'working_load_pct', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
+      { name: 'bsfc_g_per_kwh', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
       { name: 'bsfc_source', requiredCell: false, since: 'v5' },
-      { name: 'idle_fuel_per_hour', requiredCell: false, since: 'v5' },
-      { name: 'working_share', requiredCell: false, since: 'v5' },
+      { name: 'idle_fuel_per_hour', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
+      { name: 'working_share', requiredCell: false, since: 'v5', rule: OEM_NUMBER },
     ],
     example: {
       slug: 'diesel-generator', name: 'Diesel Generator', description: 'Backup power genset',

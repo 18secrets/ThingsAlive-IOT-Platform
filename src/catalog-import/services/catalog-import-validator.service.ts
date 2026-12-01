@@ -12,13 +12,14 @@ import { loadFailureModes } from '../../catalog/services/class-failure-modes';
 import { EquipmentClassFormula } from '../../catalog/entities/equipment-class-formula.entity';
 import { isWidgetType, WIDGET_SIZES, WIDGET_SPECS, WIDGET_TYPES } from '../../catalog/layout/widget-types';
 import {
-  AGGREGATION_WINDOW_VALUES, CHART_TYPE_VALUES, COMPARISON_BASIS_VALUES, CRITICALITY_VALUES, ENABLES_VALUES,
+  AGGREGATION_WINDOW_VALUES, CHART_TYPE_VALUES, COMPARISON_BASIS_VALUES, CONTENT_SHEETS, CRITICALITY_VALUES, ENABLES_VALUES,
   FORMULA_KIND_VALUES, predates, SEVERITY_VALUES, TARGET_DIRECTION_VALUES, URGENCY_VALUES,
 } from '../template-schema';
 import { analyzeSensorCapability } from './sensor-review';
 import { validateRuleRows } from './rule-content';
 import { oemFigureProblems } from '../../catalog/services/content-validation';
 import { oemFiguresFromRow, oemFiguresOf } from './class-content';
+import { classSlugProblem } from '../../catalog/class-slug';
 
 /**
  * Which column on a sheet carries its unit, wherever the sheet has one at all. Not
@@ -36,6 +37,35 @@ const UNIT_COLUMN_BY_SHEET: Record<string, string> = {
  * sharing (class_slug, signal); component_scope, criticality, min_count, enables and
  * notes are legitimately different per component and are not checked here. */
 const SIGNAL_AGREEMENT_FIELDS = ['unit', 'required', 'description', 'min', 'max', 'severity', 'rating'] as const;
+
+/** The class row's number columns other than the service interval, read off the rules the
+ * downloaded template states, so the workbook and this check cannot drift apart. Their
+ * ranges are oemFigureProblems' to judge; a word in one used to read as blank and was dropped. */
+const CLASS_NUMBER_COLUMNS = CONTENT_SHEETS.find((s) => s.sheet === 'equipment_class')!.columns
+  .filter((c) => c.rule?.excel === 'number').map((c) => c.name);
+
+/**
+ * What is wrong with an `equipment_class` row on its own (TC_287 follow-up): a new slug of
+ * the wrong shape, a service interval that is not a whole number of hours above 0 (the
+ * column is an int with that check), or a word in a number column.
+ */
+function classRowProblems(payload: Record<string, unknown>, knownSlugs: Set<string>): string[] {
+  const problems: string[] = [];
+  const slug = String(payload.slug ?? '');
+  const slugProblem = knownSlugs.has(slug) ? null : classSlugProblem(slug);
+  if (slugProblem) problems.push(slugProblem);
+
+  const cell = (k: string) => (typeof payload[k] === 'string' ? (payload[k] as string).trim() : '');
+  const interval = cell('service_interval_hours');
+  if (interval && !(/^\d+$/.test(interval) && Number(interval) > 0)) {
+    problems.push(`service_interval_hours "${interval}" must be a whole number of hours above 0`);
+  }
+  for (const k of CLASS_NUMBER_COLUMNS) {
+    const v = cell(k);
+    if (v && !Number.isFinite(Number(v))) problems.push(`${k} "${v}" must be a number`);
+  }
+  return problems;
+}
 
 const parseNumber = (value: unknown): number | undefined => {
   if (typeof value !== 'string' || value.trim() === '') return undefined;
@@ -223,6 +253,24 @@ export class CatalogImportValidatorService {
         for (const r of group) {
           invalidate(r, `${r.sheet}: duplicate within this batch (rows ${rowNumbers.join(', ')}).`);
         }
+      }
+
+      // ------------------------------------------------------- the class row itself
+      // Before "class resolves", so a type refused here takes a new type's rows with it.
+      // A new slug of the wrong shape made a type called "TC 287 New!", and a number
+      // column holding words was read as blank, so "abc" hours became no interval at all
+      // with nothing said. A slug the catalog already has is left as it is: its type is
+      // in use and cannot be renamed (migration 1766700000000-ClassSlugShape).
+      const classRows = candidates.filter((r) => r.sheet === 'equipment_class' && live(r));
+      const knownSlugs = new Set((classRows.length
+        ? await m.getRepository(EquipmentClassProfile).find({
+          select: { slug: true },
+          where: { slug: In(classRows.map((r) => String(r.payload.slug))) },
+        })
+        : []).map((c) => c.slug));
+      for (const r of classRows) {
+        const problems = classRowProblems(r.payload, knownSlugs);
+        if (problems.length) invalidate(r, `equipment_class row ${r.rowNumber}: ${problems.join('; ')}.`);
       }
 
       // ------------------------------------------------------------- class resolves
