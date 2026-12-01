@@ -233,7 +233,7 @@
     "due": "देय {{date}}",
     "compliance": "अनुपालन",
     "shieldCell": "{{category}}: {{status}}",
-    "thisWeekOee": "इस सप्ताह (OEE)",
+    "last7DaysOee": "पिछले 7 दिन (OEE)",
     "costParams": "इस मशीन के लागत पैरामीटर",
     "notSet": "सेट नहीं"
   },

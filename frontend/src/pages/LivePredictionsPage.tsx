@@ -11,12 +11,13 @@ import { SortSelect } from '../components/common/SortSelect';
 import { Input } from 'rsuite';
 import { DEFAULT_EQUIPMENT_FILTER_SCOPE, EquipmentFilters } from '../components/common/EquipmentFilters';
 import { Chip } from '../components/common/Chip';
+import { ConnectionBadge } from '../components/common/ConnectionBadge';
 import { ListTable } from '../components/common/ListTable';
 import { LIST_PANEL, TablePagination, usePagination } from '../components/common/TablePagination';
 import { ViewModeToggle, useViewMode } from '../components/common/ViewModeToggle';
 import {
-  ApiError, ClientScenario, EquipmentProfile, Plant, Prediction, PredictionSeverity,
-  apiEditMyCatalogScenario, apiGetLatestPredictions, apiListEquipment, apiListMyCatalogScenarios, apiListPlants,
+  ApiError, ClientScenario, EquipmentProfile, FleetLinkRow, Plant, Prediction, PredictionSeverity,
+  apiEditMyCatalogScenario, apiGetDeviceHealthFleet, apiGetLatestPredictions, apiListEquipment, apiListMyCatalogScenarios, apiListPlants,
 } from '../lib/api';
 import { appLocale, appTimeZone } from '../lib/dateLocale';
 import { Skeleton } from '../components/common/Skeleton';
@@ -54,10 +55,15 @@ export const LivePredictionsPage: React.FC = () => {
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [scope, setScope] = useState(DEFAULT_EQUIPMENT_FILTER_SCOPE);
   const [selectedKey, setSelectedKey] = useState('all');
+  // The Online/Offline filter was hidden here because the cards carried no connection
+  // (TC_124). A customer shown a prediction needs to know whether the machine is still
+  // reporting, so the cards carry it now and the filter applies, as on ThingsCare.
+  const [linkHealth, setLinkHealth] = useState<FleetLinkRow[]>([]);
 
   useEffect(() => {
     let live = true;
     apiListPlants().then((p) => { if (live) setPlants(p); }).catch(() => {});
+    apiGetDeviceHealthFleet().then((rows) => { if (live) setLinkHealth(rows); }).catch(() => {});
     apiListMyCatalogScenarios().then((s) => { if (live) setScenarios(s); })
       .catch((err) => { if (live) setError(err instanceof ApiError ? err.message : t('errors.loadScenarios')); });
     apiListEquipment().then((list) => {
@@ -80,13 +86,22 @@ export const LivePredictionsPage: React.FC = () => {
     () => equipment.map((e) => ({ sourceSystem: e.sourceSystem, externalId: e.externalId, label: `${e.name ?? e.externalId} (${e.externalId})` })),
     [equipment],
   );
+  /** `dark` is offline; any other recorded link state is reporting, so online — the
+   *  reading ThingsCare and Production Monitoring use. No row means no device to judge. */
+  const connectionOf = (externalId: string): 'online' | 'offline' | null => {
+    const row = linkHealth.find((r) => r.externalId === externalId);
+    if (!row) return null;
+    return row.state === 'dark' ? 'offline' : 'online';
+  };
   const visible = useMemo(() => {
     const term = scope.query.trim().toLowerCase();
     return equipment.filter((e) => (selectedKey === 'all' || `${e.sourceSystem}|${e.externalId}` === selectedKey)
       && (scope.plantId === 'all' || e.plantId === scope.plantId)
       && (scope.classSlug === 'all' || e.equipmentClassSlug === scope.classSlug)
+      && (scope.connection === 'all' || connectionOf(e.externalId) === scope.connection)
       && (!term || (e.name ?? '').toLowerCase().includes(term) || e.externalId.toLowerCase().includes(term)));
-  }, [equipment, scope, selectedKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [equipment, linkHealth, scope, selectedKey]);
   const sorted = useMemo(() => {
     const worstOf = (m: EquipmentProfile) => {
       const p = predictions.get(`${m.sourceSystem}|${m.externalId}`);
@@ -200,7 +215,6 @@ export const LivePredictionsPage: React.FC = () => {
       <div className="flex items-center gap-3 flex-wrap">
         <div className="flex-1 min-w-0">
           <EquipmentFilters
-            showConnection={false}
             scope={scope}
             onChange={setScope}
             plants={plants}
@@ -325,6 +339,7 @@ export const LivePredictionsPage: React.FC = () => {
               // rest, and the two actions sit right, as Edit does on Scenarios.
               columns={[
                 { label: ts('listCol.machine'), sortKey: 'name', grow: 2, minWidth: 120 },
+                { label: ts('listCol.connection'), width: 110 },
                 { label: ts('listCol.severity'), width: 110 },
                 { label: ts('listCol.risk'), align: 'right', sortKey: 'risk', width: 80 },
                 { label: ts('listCol.details'), grow: 3, minWidth: 170 },
@@ -338,6 +353,7 @@ export const LivePredictionsPage: React.FC = () => {
                 const { p, worst } = scoreOf(m);
                 return [
                   <span><span className="font-medium">{m.name ?? m.externalId}</span> <span className="text-slate-400">{m.externalId}</span></span>,
+                  <ConnectionBadge state={connectionOf(m.externalId)} />,
                   worst ? <Chip tone={SEVERITY_TONE(worst.severity)}>{t(`severity.${worst.severity}`, { defaultValue: worst.severity })}</Chip> : '—',
                   worst ? worst.riskScore : '—',
                   <span className="text-xs text-slate-500">{scoreSummary(p, worst)}</span>,
@@ -359,6 +375,7 @@ export const LivePredictionsPage: React.FC = () => {
                       <h4 className="font-semibold text-slate-900 dark:text-white text-base truncate">{m.name ?? m.externalId}</h4>
                       {worst && <Chip tone={SEVERITY_TONE(worst.severity)}>{t(`severity.${worst.severity}`, { defaultValue: worst.severity })}</Chip>}
                     </div>
+                    <ConnectionBadge state={connectionOf(m.externalId)} />
                     {p === undefined || p === 'unavailable' || !worst ? (
                       <p className="text-xs text-slate-400">{scoreSummary(p, worst)}</p>
                     ) : (
