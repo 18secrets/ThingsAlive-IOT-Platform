@@ -7,7 +7,7 @@ import { PlantService } from '../src/equipment/services/plant.service';
 import { ChainNode } from '../src/intelligence/services/causal-chain';
 import { ChainService, validateChain } from '../src/intelligence/services/chain.service';
 import { runTenantSpanning } from '../src/scope/tenant-session';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
 
 const OIL: ChainNode = {
@@ -151,6 +151,7 @@ describeDb('chain authoring and diagnosis', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     chains = new ChainService(ds);
     plants = new PlantService(ds);

@@ -13,7 +13,7 @@ import { ShiftService } from '../src/shift/services/shift.service';
 import { TelemetryService } from '../src/telemetry/telemetry.service';
 import { UtilizationService } from '../src/utilization/services/utilization.service';
 import { PredictionWorkRaiser } from '../src/work/services/prediction-work-raiser.service';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 
 const IST = 'Asia/Kolkata';
 const NOW = new Date('2026-09-14T09:00:00.000Z');
@@ -47,6 +47,7 @@ describeDb('link health for loggers commissioned in 2.0', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     shifts = new ShiftService(ds);
     plants = new PlantService(ds);
