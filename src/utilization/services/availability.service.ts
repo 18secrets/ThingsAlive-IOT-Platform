@@ -3,7 +3,6 @@ import { DataSource, EntityManager, In } from 'typeorm';
 import { WindowReading } from '../../alert/services/alert-rules';
 import { RequestScope } from '../../auth/types/request-scope';
 import { EquipmentProfile } from '../../equipment/equipment-profile.entity';
-import { TelemetryWindowReader } from '../../kpi/services/telemetry-window-reader';
 import { SignalBindingVersion } from '../../signal-binding/entities/signal-binding-version.entity';
 import { withTenantSession } from '../../scope/tenant-session';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
@@ -11,6 +10,8 @@ import {
   aggregateAvailability, Availability, AVAILABILITY_SIGNALS, computeAvailability,
   FleetAvailability, Period,
 } from './availability';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
+import type { TelemetryStore } from '../../telemetry/store/telemetry-store';
 
 export interface EquipmentAvailability extends Availability {
   sourceSystem: string;
@@ -29,7 +30,7 @@ export interface EquipmentAvailability extends Availability {
  */
 @Injectable()
 export class AvailabilityService {
-  private readonly telemetry = new TelemetryWindowReader();
+  private readonly telemetry = telemetry;
 
   constructor(private readonly ds: DataSource) {}
 
@@ -136,7 +137,7 @@ export async function firstLoggerBoundAt(
  * the chain's denominators disagree.
  */
 export async function readEngineState(
-  reader: TelemetryWindowReader, m: EntityManager, tenantId: string, imeis: string[], period: Period,
+  reader: TelemetryStore, m: EntityManager, tenantId: string, imeis: string[], period: Period,
 ): Promise<WindowReading[]> {
   const bySignal = await reader.read(m, tenantId, imeis, [...AVAILABILITY_SIGNALS], period.from, period.to);
   const readings: WindowReading[] = [];

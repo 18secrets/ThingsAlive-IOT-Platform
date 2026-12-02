@@ -55,8 +55,20 @@ ENV NODE_ENV=production
 # Production dependencies only. `npm ci --omit=dev` against the same lockfile, so the
 # runtime tree is a strict subset of what the build resolved rather than a second,
 # independent resolution.
+# GridDB's C client, for reading raw telemetry from GridDB (D65, QGDB3-read): the same
+# pinned release and check as the scheduler's below. Installed whatever the read mode;
+# TELEMETRY_STORE_READ decides whether it is ever loaded, and a mode switch must not need
+# an image rebuild.
+ARG GRIDDB_C_CLIENT_SHA256=19c2d864d38502b5d77d276602777a4b29c99069517c35770b1598129926645a
+RUN node -e "fetch('https://github.com/griddb/c_client/releases/download/v5.6.0/griddb-c-client_5.6.0_amd64.deb').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer()}).then(b=>require('fs').writeFileSync('/tmp/griddb-c-client.deb',Buffer.from(b)))" \
+ && echo "${GRIDDB_C_CLIENT_SHA256}  /tmp/griddb-c-client.deb" | sha256sum -c - \
+ && apt-get update && apt-get install -y --no-install-recommends /tmp/griddb-c-client.deb \
+ && rm -rf /var/lib/apt/lists/* /tmp/griddb-c-client.deb
+
 COPY package.json package-lock.json* .npmrc ./
-RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force \
+RUN npm ci --omit=dev --no-audit --no-fund \
+ && npm install --no-save --omit=dev --ignore-scripts --no-audit --no-fund griddb-node-api@0.8.6 \
+ && npm cache clean --force \
  && node -e "require('fs').accessSync('node_modules/onnxruntime-node/bin/napi-v6/linux/x64/libonnxruntime.so.1')" \
  && rm -rf node_modules/onnxruntime-web \
            node_modules/onnxruntime-node/bin/napi-v6/darwin node_modules/onnxruntime-node/bin/napi-v6/win32
@@ -108,8 +120,7 @@ ENV HF_HUB_OFFLINE=1 \
     TTM_MODEL_DIR=/opt/models/ttm-r2 \
     FORECAST_PYTHON=/opt/venv/bin/python
 
-# GridDB's C client, for the telemetry mirror (D65), scheduler only: the api never talks
-# to GridDB. Fetched with node because the slim image has no curl, and pinned by sha256 so
+# GridDB's C client, for the telemetry mirror (D65) and the read store. Fetched with node because the slim image has no curl, and pinned by sha256 so
 # a replaced release asset fails the build instead of shipping. x86_64 only, like Railway.
 ARG GRIDDB_C_CLIENT_SHA256=19c2d864d38502b5d77d276602777a4b29c99069517c35770b1598129926645a
 RUN node -e "fetch('https://github.com/griddb/c_client/releases/download/v5.6.0/griddb-c-client_5.6.0_amd64.deb').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer()}).then(b=>require('fs').writeFileSync('/tmp/griddb-c-client.deb',Buffer.from(b)))" \

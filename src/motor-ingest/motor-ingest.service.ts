@@ -8,9 +8,9 @@ import { RUNNING_SIGNAL } from '../shift/services/running-status';
 import { AlertService } from '../alert/services/alert.service';
 import { LOGGER_OFFLINE_SECONDS } from '../page/live-machine';
 import { recordMotorFaults } from './motor-fault-codes';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** Its own lock, not the shift runner's: the two may run side by side. */
 export const MOTOR_TELEMETRY_LOCK_KEY = 7_315_009;

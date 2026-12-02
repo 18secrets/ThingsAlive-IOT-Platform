@@ -5,7 +5,8 @@ import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { bindingSegments, overlapping } from '../../signal-binding/services/signal-binding.service';
 import { AVAILABILITY_SIGNALS, operatingIntervals } from '../../utilization/services/availability';
 import { EquipmentRef } from '../types';
-import { TelemetryWindowReader } from './telemetry-window-reader';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
+import type { TelemetryStore } from '../../telemetry/store/telemetry-store';
 
 /**
  * The machine's operating periods across a window (task QFIX-BASELINE) — Availability's
@@ -20,7 +21,7 @@ import { TelemetryWindowReader } from './telemetry-window-reader';
  */
 export async function loadOperatingGate(
   m: EntityManager, tenantId: string, equipment: EquipmentRef, from: Date, to: Date,
-  reader: TelemetryWindowReader = new TelemetryWindowReader(),
+  reader: TelemetryStore = telemetry,
 ): Promise<OperatingGate> {
   const shifts = await m.getRepository(EquipmentShift).find({
     where: { tenantId, sourceSystem: equipment.sourceSystem, externalId: equipment.externalId, status: 'active' },

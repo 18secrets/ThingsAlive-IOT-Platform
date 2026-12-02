@@ -12,9 +12,9 @@ import {
   sumExclusions,
 } from './backtest-scoring';
 import { EvalDataset, EvalKind, EvalResult, EvalRun, EvalStatus } from './evaluation.entities';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** Beside the shift (…001) and forecast (…002) pass locks: one per kind, so two runs of
  * one kind never interleave their writes and two kinds never wait on each other (§6). */

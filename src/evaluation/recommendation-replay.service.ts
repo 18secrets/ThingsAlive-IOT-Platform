@@ -16,9 +16,9 @@ import { WorkOrder } from '../work/entities/work-order.entity';
 import { EvalDataset, EvalResult, EvalRun, EvalStatus } from './evaluation.entities';
 import { DEFAULT_BUDGET_SECONDS, DEFAULT_BUDGET_SERIES, EVAL_LOCK_KEYS, EvalSummary } from './evaluation.service';
 import { agreement, coverageHonesty, grounding, SelectionTally, selectedMode, Vocabulary } from './replay-scoring';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** Bumped when the replay's scoring changes, so two runs' numbers are known to be comparable or not. */
 export const REPLAY_SCORER_VERSION = 'qeval1c-1';

@@ -87,7 +87,9 @@ export class GriddbMirrorService {
           for (const c of [...new Set(rows.map((r) => containerName(toReading(r))))].sort()) {
             await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${c}`]);
           }
-          written = await store.write((await currentValues(m, rows)).map(toReading));
+          const current = await currentValues(m, rows);
+          written = await store.write(current.map(toReading));
+          await noteSeries(m, current);
           await m.query(`DELETE FROM griddb_mirror_queue WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
         }
         await m.query(
@@ -189,6 +191,30 @@ async function currentValues(m: EntityManager, rows: QueueRow[]): Promise<QueueR
       WHERE r.source_timestamp >= $4 AND r.source_timestamp <= $5`,
     [list.map((r) => r.imei), list.map((r) => r.signal), list.map((r) => r.source_timestamp),
       new Date(Math.min(...ts)), new Date(Math.max(...ts))],
+  );
+}
+
+/**
+ * Records in `telemetry_series_month` the months these readings were written to. Inside
+ * the pass's transaction and under the containers' locks it already holds, so the list
+ * moves with GridDB's commit and two passes never contend for one row. Upserted in key
+ * order all the same, the order the locks were taken in.
+ */
+async function noteSeries(m: EntityManager, rows: QueueRow[]): Promise<void> {
+  if (!rows.length) return;
+  await m.query(
+    `INSERT INTO telemetry_series_month (tenant_id, imei, signal, month, first_at, last_at, last_received_at)
+     SELECT tenant_id, imei, signal, (date_trunc('month', at AT TIME ZONE 'UTC'))::date, min(at), max(at), max(received)
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::timestamptz[])
+            AS r(tenant_id, imei, signal, at, received)
+      GROUP BY 1, 2, 3, 4
+      ORDER BY 1, 2, 3, 4
+     ON CONFLICT (tenant_id, imei, signal, month) DO UPDATE
+       SET first_at = least(telemetry_series_month.first_at, EXCLUDED.first_at),
+           last_at = greatest(telemetry_series_month.last_at, EXCLUDED.last_at),
+           last_received_at = greatest(telemetry_series_month.last_received_at, EXCLUDED.last_received_at)`,
+    [rows.map((r) => r.tenant_id), rows.map((r) => r.imei), rows.map((r) => r.signal),
+      rows.map((r) => r.source_timestamp), rows.map((r) => r.received_at)],
   );
 }
 

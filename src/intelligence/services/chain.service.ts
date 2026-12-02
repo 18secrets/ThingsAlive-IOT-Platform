@@ -9,9 +9,9 @@ import {
   CausalChain, ChainDiagnosis, ChainNode, ChainProjection,
   diagnoseChain, projectChain, topologicalOrder,
 } from './causal-chain';
-import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** How far back to read telemetry when diagnosing. One shift plus the longest lag. */
 export const DIAGNOSIS_WINDOW_HOURS = 12;

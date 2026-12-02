@@ -3,7 +3,6 @@ import { DataSource, EntityManager } from 'typeorm';
 import { EquipmentClassSensorRequirement } from '../catalog/entities/equipment-class-sensor-requirement.entity';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { KpiEvaluatorService } from '../kpi/services/kpi-evaluator.service';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { runTenantSpanning, withTenantId } from '../scope/tenant-session';
 import { tryTakePassLock } from '../shift/services/pass-lock';
 import { overlapping } from '../signal-binding/services/signal-binding.service';
@@ -20,6 +19,7 @@ import { ForecastReader } from './forecast-reader';
 import {
   FORECAST_WORKER, ForecastRequest, ForecastResponse, runWorker, WorkerCommand,
 } from './forecast-worker';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 export interface PassOptions {
   /** Defaults to a quarter of the cadence (Q4). */
@@ -74,7 +74,7 @@ const HOUR_MS = FORECAST_STEP_SECONDS * 1000;
 @Injectable()
 export class ForecastService {
   private readonly logger = new Logger(ForecastService.name);
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(
     private readonly ds: DataSource,

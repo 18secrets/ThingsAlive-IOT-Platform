@@ -1,9 +1,9 @@
 import { DataSource } from 'typeorm';
 import { RequestScope } from '../auth/types/request-scope';
 import { LayoutInput, SiteTwinService } from './site-twin.service';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /**
  * The demo sites' digital twins, for the demo streams: `seed-demo --top-up --follow`

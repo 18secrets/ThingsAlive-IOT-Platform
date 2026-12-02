@@ -1,10 +1,10 @@
 import { EntityManager } from 'typeorm';
 import { EquipmentClassSensorRequirement } from '../catalog/entities/equipment-class-sensor-requirement.entity';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { tenantStaleAfterSeconds } from '../parameters/services/parameter-resolution';
 import { bindingSegments, BindingSegment, EquipmentRef } from '../signal-binding/services/signal-binding.service';
 import { classifyFreshness, resolveStaleAfterSeconds } from '../signal-binding/services/signal-freshness';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 /**
  * Which signals this machine's class version declares a forecast for (D40 §3) — the one
@@ -52,7 +52,7 @@ export async function signalInputs(
   const ref: EquipmentRef = { sourceSystem: profile.sourceSystem, externalId: profile.externalId };
   const roles = requirements.map((r) => r.measurementRole);
   const segments = await bindingSegments(m, tenantId, ref, roles, { by: 'measurementRole' });
-  const latest = await new TelemetryWindowReader().latestPerSignalInSegments(
+  const latest = await telemetry.latestPerSignalInSegments(
     m, tenantId, segments.map(({ signal, imei, from, to }) => ({ signal, imei, from, to })), at,
   );
   const tenantStale = await tenantStaleAfterSeconds(m, tenantId, profile, at);

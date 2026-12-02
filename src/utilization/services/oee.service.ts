@@ -5,7 +5,6 @@ import { EquipmentClassProfile } from '../../catalog/entities/equipment-class-pr
 import { readFuelFigures } from '../../catalog/services/class-fuel-figures';
 import { SIGNALS } from '../../common/signals';
 import { EquipmentProfile } from '../../equipment/equipment-profile.entity';
-import { TelemetryWindowReader } from '../../kpi/services/telemetry-window-reader';
 import { chainForEquipment, resolveParameters } from '../../parameters/services/parameter-resolution';
 import { withTenantSession } from '../../scope/tenant-session';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
@@ -18,6 +17,7 @@ import {
   detectBreakdowns, FactorState, fuelBurned, oeeOf, overlapMinutes, performanceOf, qualityOf, Readiness,
   Sample, subtract,
 } from './oee';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
 /** A named calendar window, or `range`: the from/to someone picked (test report P3-D4). */
 export type OeeWindow = 'day' | 'week' | 'month' | 'range';
@@ -140,7 +140,7 @@ const SCOPE_NAME: Record<string, ParameterSource> = {
  */
 @Injectable()
 export class OeeService {
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(private readonly ds: DataSource) {}
 
