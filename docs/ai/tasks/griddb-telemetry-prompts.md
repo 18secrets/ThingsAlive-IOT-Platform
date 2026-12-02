@@ -57,16 +57,20 @@ stop and report it.
 **Branch:** `feature/griddb-telemetry-store`.
 
 - Add `griddb-node-api` (approved in D64) and the GridDB C client to the Dockerfile.
-- `GridDbTelemetryStore`: one TimeSeries container per series, named as D64 says, row key
-  `source_timestamp`. Container names come only from the resolved tenant plus IMEI plus
-  signal, sanitised; a name that would not round-trip is refused.
+- `GridDbTelemetryStore`: one TimeSeries container per series per month, named as D64
+  says, row key `source_timestamp`. Container names come only from the resolved tenant
+  plus IMEI plus signal plus month, sanitised; a name that would not round-trip is refused.
+  A window that crosses a month reads both containers and merges in order.
+- Writes follow D64's first-wins procedure: sentinel lock, read present keys, put only
+  the absent ones, commit. `put` alone is never used for a reading.
 - `TELEMETRY_STORE_WRITE=postgres|dual` and `TELEMETRY_STORE_READ=postgres|griddb`,
   defaulting to `postgres` / `postgres`. Dual write goes to GridDB first, then Postgres,
   then the watermark (D64's ordering).
 - Tests, against a GridDB in the test setup:
-  - a re-sent reading for the same timestamp is stored once;
-  - two batches for the same series fired together (`Promise.allSettled`) both settle,
-    and each timestamp is stored once;
+  - a re-sent reading for the same timestamp is stored once, with the **first** value and
+    the **first** `received_at`, and is counted as a duplicate;
+  - two overlapping batches for the same series fired together (`Promise.allSettled`) both
+    settle, each timestamp is stored once, and it holds the first value;
   - a read for tenant A never returns tenant B's series, attempted, not asserted by name;
   - the port's contract suite passes against both stores.
 
@@ -82,9 +86,11 @@ Do not redeploy anything.
 - A comparison job: for one shift cycle, every read through the port is served from Postgres
   and compared with GridDB; differences are logged with the series and window.
 - After a clean cycle, `TELEMETRY_STORE_READ=griddb` (again, a named variable change).
-- The D14 export reads from the port. GridDB row expiry for a window is set only after that
-  window's export is verified by count and checksum; the expiry is refused otherwise,
-  the same way the `DROP TABLE` is today.
+- The D14 export reads from the port. A month's containers are dropped only after that
+  month's export is verified by count and checksum; the drop is refused otherwise, the
+  same way the `DROP TABLE` is today. (GridDB 5.x has no row expiry; QGDB1 found it.)
+- A test attempts the drop with a mismatched checksum and expects it refused, with the
+  containers still readable.
 - No migration drops `telemetry_reading`. The partitions age out under D14.
 
 ## Open before QGDB3

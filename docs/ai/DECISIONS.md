@@ -854,10 +854,21 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   row-level security or `SELECT … FOR UPDATE`, and a transaction covers one container.
   The import-batch lock, the integrity rules this repo keeps in the database, and G01's
   RLS would all become service checks, which lose to a concurrent write.
-- **Shape:** one TimeSeries container per series, named
-  `tr_<tenant>_<imei>_<signal>` (sanitised), row key `source_timestamp`. The row key is
-  the dedupe index: a re-sent reading overwrites itself, so late arrivals and logger
-  backlogs stay idempotent without a unique index.
+- **Shape (amended after QGDB1):** one TimeSeries container per series **per month**,
+  named `tr_<tenant>_<imei>_<signal>_<yyyy_mm>` (sanitised), row key `source_timestamp`.
+  The month is in the name because retention drops whole containers (below); a read
+  across a month boundary is two containers, joined in the store port.
+- **Duplicates: the first copy wins, as today (amended after QGDB1).** A GridDB `put` on
+  an existing key overwrites it and reports nothing, so a retry would move `received_at`
+  (the arrival clock G06 preserves) and a corrected resend would replace the value, and
+  ingest could no longer count duplicates. So a batch writes inside one container
+  transaction: take `get(<sentinel row>, forUpdate=true)` first, which holds a row lock
+  until commit and so serialises writers to that container; read the keys already present
+  in the batch's time range; `put` only the absent ones; commit. Duplicates are the
+  difference, counted as today. The sentinel row sits at the month's first instant minus
+  one millisecond, outside every reading window. This is the read-then-write CLAUDE.md
+  warns about, made safe by the lock, so it ships with the two-batches-together test
+  (`Promise.allSettled`) asserting one row per timestamp and the first value kept.
 - **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
   container name and is resolved on the server (G01); no caller ever supplies a container
   name. A test reads another tenant's series and expects nothing back.
@@ -869,11 +880,21 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   databases. Order is: write to GridDB, then advance the watermark in Postgres. A crash
   between them re-sends readings, which the row key absorbs; the reverse order could skip
   readings, so it is refused.
-- **D14 still holds.** 90 days hot; export to Parquet per tenant prefix, verify count and
-  checksum, then expire. GridDB's row expiry replaces `DROP TABLE` on a partition, and
-  only after the export for that window is verified.
+- **D14 still holds (amended after QGDB1).** 90 days hot; export to Parquet per tenant
+  prefix, verify count and checksum, then `dropContainer` on that month's containers,
+  refused if the export does not match, exactly as `DROP TABLE` on a partition is today.
+  GridDB 5.x refuses row expiry outright (`1007 CM_NOT_SUPPORTED`), and a clock-driven
+  expiry could not wait for a verified export anyway.
 - **Client:** `griddb-node-api`, approved by name 2026-12-02. It needs the GridDB C client
-  in the image; that is part of the first task, not discovered at deploy.
+  in the image; that is part of the first task, not discovered at deploy. x86_64 only.
+  `0.8.6` installs only with `--ignore-scripts` (its published package has no
+  `binding.gyp`), using the prebuilt binary it ships.
+- **What QGDB1 measured** (`docs/ai/evidence/griddb-benchmark.md`, ARM, GridDB
+  emulated): storage 52 bytes per reading against 367 in today's table, about 7× smaller;
+  ingest and reads unproven, because emulated timings settle nothing. Speed and ingest stay
+  a bet until a run on x86_64. The storage win is compared with a narrow Postgres table
+  (one series id, no uuid, one index) before QGDB2 starts; if that closes most of the
+  gap, this decision is reopened on storage too.
 - **Cutover runs dual-write first.** Postgres stays the source of reads until the
   comparison holds for a full shift cycle; then reads flip behind a flag; then the
   partitions age out under D14. No migration deletes `telemetry_reading`.
