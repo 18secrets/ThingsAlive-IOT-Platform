@@ -901,9 +901,21 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   image, with a volume and a start command that rewrites the node's own address on every
   boot. The image writes its IP into its config only on first start, and Railway gives a
   redeployed container a new one; QGDB1 hit exactly that failure locally.
-- **Cutover runs dual-write first.** Postgres stays the source of reads until the
-  comparison holds for a full shift cycle; then reads flip behind a flag; then the
-  partitions age out under D14. No migration deletes `telemetry_reading`.
+- **Cutover: a short overlap, then Postgres stops holding readings.** Tapas, 2026-12-02:
+  readings are not to live in two places for longer than it takes to prove GridDB. So
+  the order is: GridDB service, then a mirror job that copies every inserted reading into
+  GridDB (a statement trigger fills a queue table, the outbox pattern of D11, so all six
+  writers are covered without touching them), then the read port, then one shift of
+  comparison, then reads flip to GridDB and **writers stop inserting into
+  `telemetry_reading`**. Its partitions then age out under D64's retention. No migration
+  deletes the table.
+- **The trigger cannot fill the disk.** It enqueues only while the mirror's heartbeat is
+  under ten minutes old. A stopped mirror means a gap in GridDB, logged and back-filled,
+  never an unbounded queue (28 Nov's full disk is the failure being avoided).
+- **An email when GridDB stops taking data.** When a mirror pass fails, or the mirror is
+  more than ten minutes behind, the scheduler emails through the existing incident mail
+  (the one motor alerts use, `INCIDENT_NOTIFY_ENABLED`): once on the way down, once on recovery,
+  never once per pass. After the flip the same check moves to the write path.
 
 ## Open, and blocking something
 
