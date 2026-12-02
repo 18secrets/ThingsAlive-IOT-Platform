@@ -831,7 +831,7 @@ had none. `src/machine-health/health-score.ts`.
 - Bands-only was set aside because the guide's field is a number; risk-only because a
   machine with an open critical alert and no prediction would score 100.
 
-## D64 — Hot telemetry moves to GridDB; everything else stays in Postgres
+## D65 — Hot telemetry moves to GridDB; everything else stays in Postgres
 
 Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres entirely).
 **Amends D13 and D14** for `telemetry_reading` only. D09/D47, D11 and every table that

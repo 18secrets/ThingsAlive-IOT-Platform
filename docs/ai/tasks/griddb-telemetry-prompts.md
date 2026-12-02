@@ -1,7 +1,7 @@
-# QGDB — hot telemetry on GridDB (D64)
+# QGDB — hot telemetry on GridDB (D65)
 
 Paste into Claude Code CLI in the repository root.
-Read `CLAUDE.md` first; every rule in it applies. Read D12, D13, D14 and **D64** in
+Read `CLAUDE.md` first; every rule in it applies. Read D12, D13, D14 and **D65** in
 `docs/ai/DECISIONS.md` before anything else.
 
 Four tasks, in order. Each is its own branch and its own MR. Do not start the next until
@@ -13,7 +13,7 @@ the previous one is merged.
 
 **Branch:** `feature/griddb-benchmark` off `origin/main`.
 
-D64 is a bet on growth; this task is the evidence. Nothing under `src/` changes.
+D65 is a bet on growth; this task is the evidence. Nothing under `src/` changes.
 
 - A throwaway GridDB (Docker `griddb/griddb`, pinned tag) and the local Postgres with the
   QPART1 partitions.
@@ -28,8 +28,8 @@ D64 is a bet on growth; this task is the evidence. Nothing under `src/` changes.
      duplicate.
 - Scripts go in `scripts/griddb-bench/`. Uses `griddb-node-api` there only.
 
-**Done when:** the evidence file states, for each of the four reasons in D64, whether
-GridDB won and by how much. If it lost on storage or reads, stop and report; D64 is
+**Done when:** the evidence file states, for each of the four reasons in D65, whether
+GridDB won and by how much. If it lost on storage or reads, stop and report; D65 is
 reopened, not carried.
 
 ## QGDB2 — the `TelemetryStore` port, Postgres behind it
@@ -56,16 +56,16 @@ stop and report it.
 
 **Branch:** `feature/griddb-telemetry-store`.
 
-- Add `griddb-node-api` (approved in D64) and the GridDB C client to the Dockerfile.
-- `GridDbTelemetryStore`: one TimeSeries container per series per month, named as D64
+- Add `griddb-node-api` (approved in D65) and the GridDB C client to the Dockerfile.
+- `GridDbTelemetryStore`: one TimeSeries container per series per month, named as D65
   says, row key `source_timestamp`. Container names come only from the resolved tenant
   plus IMEI plus signal plus month, sanitised; a name that would not round-trip is refused.
   A window that crosses a month reads both containers and merges in order.
-- Writes follow D64's first-wins procedure: sentinel lock, read present keys, put only
+- Writes follow D65's first-wins procedure: sentinel lock, read present keys, put only
   the absent ones, commit. `put` alone is never used for a reading.
 - `TELEMETRY_STORE_WRITE=postgres|dual` and `TELEMETRY_STORE_READ=postgres|griddb`,
   defaulting to `postgres` / `postgres`. Dual write goes to GridDB first, then Postgres,
-  then the watermark (D64's ordering).
+  then the watermark (D65's ordering).
 - Tests, against a GridDB in the test setup:
   - a re-sent reading for the same timestamp is stored once, with the **first** value and
     the **first** `received_at`, and is counted as a duplicate;
