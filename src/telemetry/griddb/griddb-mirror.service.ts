@@ -1,8 +1,8 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { MailService } from '../../mail/mail.service';
 import { runTenantSpanning } from '../../scope/tenant-session';
-import { MirrorReading, TelemetryWriteStore } from './griddb-store';
+import { containerName, MirrorReading, TelemetryWriteStore } from './griddb-store';
 
 export const GRIDDB_WRITE_STORE = Symbol('GRIDDB_WRITE_STORE');
 
@@ -38,9 +38,14 @@ interface QueueRow {
  *
  * Order inside a pass: rows are claimed with `FOR UPDATE SKIP LOCKED`, written to GridDB
  * and committed there, and only then deleted from the queue and committed here. A crash
- * between the two commits leaves rows that GridDB already holds; the next pass offers
- * them again and the store's first-wins write ignores them. The reverse order could
- * delete a reading GridDB never got, so it is not used.
+ * between the two commits leaves rows that GridDB already holds; the next pass writes
+ * them again, with the same value. The reverse order could delete a reading GridDB never
+ * got, so it is not used.
+ *
+ * A queue row says which reading changed, not what it now is: the value written is the
+ * one Postgres holds when the container's lock has been taken. Two passes that each hold
+ * a version of one reading (its insert, then its revision) therefore cannot leave the
+ * older one in GridDB, whichever order they reach it in.
  *
  * The heartbeat the trigger reads moves only after GridDB answered. A mirror that is
  * running but cannot reach GridDB therefore stops the queue growing within ten minutes,
@@ -77,10 +82,12 @@ export class GriddbMirrorService {
           // One writer per GridDB container at a time. The lock is Postgres's, held to the
           // end of this transaction: the GridDB Node binding offers no row lock that holds
           // (QGDB3 found `fetch(true)` let a second writer straight through), and every
-          // GridDB write already happens inside one of these transactions.
-          written = await store.writeFirstWins(rows.map(toReading), async (container) => {
-            await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${container}`]);
-          });
+          // GridDB write already happens inside one of these transactions. Taken in sorted
+          // order, so two passes needing the same containers cannot deadlock.
+          for (const c of [...new Set(rows.map((r) => containerName(toReading(r))))].sort()) {
+            await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${c}`]);
+          }
+          written = await store.write((await currentValues(m, rows)).map(toReading));
           await m.query(`DELETE FROM griddb_mirror_queue WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
         }
         await m.query(
@@ -163,6 +170,26 @@ export class GriddbMirrorService {
       await this.mail.send({ to: p.email, subject, text: `Hello ${p.full_name ?? ''},\n\n${text}\n` });
     }
   }
+}
+
+/**
+ * What Postgres holds now for each queued reading. A reading gone since it was queued
+ * (its partition dropped under retention) has nothing to write. The outer bounds let the
+ * planner prune partitions; the join alone would probe every month.
+ */
+async function currentValues(m: EntityManager, rows: QueueRow[]): Promise<QueueRow[]> {
+  const keys = new Map<string, QueueRow>();
+  for (const r of rows) keys.set(`${r.imei}\u0000${r.signal}\u0000${new Date(r.source_timestamp).getTime()}`, r);
+  const list = [...keys.values()];
+  const ts = list.map((r) => new Date(r.source_timestamp).getTime());
+  return m.query(
+    `SELECT r.tenant_id, r.imei, r.signal, r.value, r.unit, r.source_timestamp, r.received_at, r.source
+       FROM unnest($1::text[], $2::text[], $3::timestamptz[]) AS k(imei, signal, at)
+       JOIN telemetry_reading r ON r.imei = k.imei AND r.signal = k.signal AND r.source_timestamp = k.at
+      WHERE r.source_timestamp >= $4 AND r.source_timestamp <= $5`,
+    [list.map((r) => r.imei), list.map((r) => r.signal), list.map((r) => r.source_timestamp),
+      new Date(Math.min(...ts)), new Date(Math.max(...ts))],
+  );
 }
 
 /** TypeORM hands back `[rows, count]` for an UPDATE … RETURNING on Postgres. */

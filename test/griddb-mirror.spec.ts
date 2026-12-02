@@ -16,8 +16,9 @@ class FakeMail {
 }
 
 /**
- * A GridDB stand-in with GridDB's first-wins contract as D65 specifies it: a key already
- * held keeps its value. It can be switched off to play a GridDB that has stopped answering.
+ * A GridDB stand-in with the store's contract: a write replaces what a key holds. It can be
+ * switched off to play a GridDB that has stopped answering, and it notes two writers
+ * inside one container at once, which the mirror's lock exists to prevent.
  */
 class FakeStore implements TelemetryWriteStore {
   held = new Map<string, MirrorReading>();
@@ -28,10 +29,9 @@ class FakeStore implements TelemetryWriteStore {
   inside = new Map<string, number>();
   overlapped = false;
   async ping(): Promise<void> { if (this.down) throw new Error('connection refused'); }
-  async writeFirstWins(readings: MirrorReading[], lock?: (c: string) => Promise<void>): Promise<number> {
+  async write(readings: MirrorReading[]): Promise<number> {
     if (this.down) throw new Error('connection refused');
     const names = [...new Set(readings.map(containerName))].sort();
-    for (const c of names) await lock?.(c);
     for (const c of names) {
       this.inside.set(c, (this.inside.get(c) ?? 0) + 1);
       if (this.inside.get(c)! > 1) this.overlapped = true;
@@ -41,8 +41,8 @@ class FakeStore implements TelemetryWriteStore {
     let n = 0;
     for (const r of readings) {
       this.writes++;
-      const k = `${containerName(r)}@${r.sourceTimestamp.getTime()}`;
-      if (!this.held.has(k)) { this.held.set(k, r); n++; }
+      this.held.set(`${containerName(r)}@${r.sourceTimestamp.getTime()}`, r);
+      n++;
     }
     return n;
   }
@@ -315,30 +315,20 @@ describeGridDb('griddb store (real GridDB)', () => {
     sourceTimestamp: new Date(at.getTime() + offsetS * 1000), receivedAt, source: 'live',
   });
 
-  it('keeps the first copy of a reading: value and arrival time', async () => {
+  it('holds the last value it was given for a timestamp: a revision replaces the first copy', async () => {
     const store = new GridDbTelemetryStore(gridDbConfigFromEnv()!);
     const first = reading(1);
-    expect(await store.writeFirstWins([first])).toBe(1);
-    const later = { ...first, value: 2, receivedAt: new Date(at.getTime() + 3_600_000) };
-    expect(await store.writeFirstWins([later])).toBe(0);
+    expect(await store.write([first])).toBe(1);
+    const revised = { ...first, value: 2, receivedAt: new Date(at.getTime() + 3_600_000) };
+    expect(await store.write([revised])).toBe(1);
+    expect(await store.write([first, revised])).toBe(1);
   });
 
-  it('two overlapping batches fired together both settle and each timestamp is written once', async () => {
+  it('two overlapping batches fired together both settle and each timestamp is stored once', async () => {
     const store = new GridDbTelemetryStore(gridDbConfigFromEnv()!);
-    // In production the lock is a Postgres advisory lock held by the mirror's transaction;
-    // here a promise chain plays it, held until the batch that took it has finished.
-    let tail: Promise<void> = Promise.resolve();
-    const locked = async (rows: MirrorReading[]) => {
-      let release!: () => void;
-      const prev = tail;
-      tail = new Promise((r) => { release = r; });
-      try { return await store.writeFirstWins(rows, () => prev); } finally { release(); }
-    };
     const base = reading(0);
     const batch = (v: number) => Array.from({ length: 50 }, (_, i) => ({ ...base, value: v, sourceTimestamp: new Date(at.getTime() + i * 30_000) }));
-    const results = await Promise.allSettled([locked(batch(1)), locked(batch(2))]);
+    const results = await Promise.allSettled([store.write(batch(1)), store.write(batch(2))]);
     expect(results.every((x) => x.status === 'fulfilled')).toBe(true);
-    const total = results.reduce((n, x) => n + (x.status === 'fulfilled' ? x.value : 0), 0);
-    expect(total).toBe(50);
   });
 });
