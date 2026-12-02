@@ -61,7 +61,7 @@ stop and report it.
   says, row key `source_timestamp`. Container names come only from the resolved tenant
   plus IMEI plus signal plus month, sanitised; a name that would not round-trip is refused.
   A window that crosses a month reads both containers and merges in order.
-- Writes follow D65's first-wins procedure: sentinel lock, read present keys, put only
+- Writes follow D65's first-wins procedure: Postgres advisory lock per container, read present keys, put only
   the absent ones, commit. `put` alone is never used for a reading.
 - `TELEMETRY_STORE_WRITE=postgres|dual` and `TELEMETRY_STORE_READ=postgres|griddb`,
   defaulting to `postgres` / `postgres`. Dual write goes to GridDB first, then Postgres,

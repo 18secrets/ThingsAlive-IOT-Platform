@@ -861,14 +861,18 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
 - **Duplicates: the first copy wins, as today (amended after QGDB1).** A GridDB `put` on
   an existing key overwrites it and reports nothing, so a retry would move `received_at`
   (the arrival clock G06 preserves) and a corrected resend would replace the value, and
-  ingest could no longer count duplicates. So a batch writes inside one container
-  transaction: take `get(<sentinel row>, forUpdate=true)` first, which holds a row lock
-  until commit and so serialises writers to that container; read the keys already present
-  in the batch's time range; `put` only the absent ones; commit. Duplicates are the
-  difference, counted as today. The sentinel row sits at the month's first instant minus
-  one millisecond, outside every reading window. This is the read-then-write CLAUDE.md
-  warns about, made safe by the lock, so it ships with the two-batches-together test
-  (`Promise.allSettled`) asserting one row per timestamp and the first value kept.
+  ingest could no longer count duplicates. So a batch takes a lock per container, reads
+  the keys already present in its time range, `put`s only the absent ones, and commits.
+  Duplicates are the difference, counted as today. **The lock is a Postgres advisory lock**
+  (`pg_advisory_xact_lock` on the container name), held by the writer's Postgres
+  transaction until it commits, and taken in sorted container order so two writers cannot
+  deadlock. Not a GridDB lock: the Node binding refuses `get(key, forUpdate)`, and a
+  `fetch(true)` row lock let a second writer straight through in testing (QGDB3). Every
+  GridDB write happens inside a Postgres transaction anyway, so the mutex lives where
+  the rest of this repo's integrity rules do. This is the read-then-write CLAUDE.md warns
+  about, made safe by the lock; the mirror's spec proves the lock by failing without it,
+  and runs two overlapping batches together against a real GridDB (one row per
+  timestamp, the first value kept).
 - **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
   container name and is resolved on the server (G01); no caller ever supplies a container
   name. A test reads another tenant's series and expects nothing back.
