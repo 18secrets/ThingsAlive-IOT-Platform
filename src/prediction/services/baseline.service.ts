@@ -5,6 +5,9 @@ import { canGate, loadOperatingGate } from '../../kpi/services/operating-gate';
 import { withTenantSession } from '../../scope/tenant-session';
 import { boundImeis } from '../../signal-binding/services/signal-binding.service';
 import { BaselineSource, PredictionBaseline } from '../entities/prediction-baseline.entity';
+import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** Thirty days of history is the default reference for a Tier 1 z-score. */
 export const DEFAULT_WINDOW_DAYS = 30;
@@ -72,37 +75,8 @@ export class BaselineService {
       const gate = await loadOperatingGate(m, scope.tenantId, target, from, now);
       const periods = canGate(gate) ? gate.periods : null;
 
-      const rows: AggregateRow[] = await m.query(
-        `SELECT "signal",
-                avg("value")                                            AS mean,
-                coalesce(stddev_samp("value"), 0)                        AS stddev,
-                count(*)::int                                            AS sample_count,
-                min("source_timestamp")                                  AS first_at,
-                max("source_timestamp")                                  AS last_at,
-                count(DISTINCT date_trunc('day', "source_timestamp"))::int AS days_with_data,
-                count(*) FILTER (WHERE "source" = 'live')::int            AS live_count,
-                count(*) FILTER (WHERE "source" <> 'live')::int           AS other_count
-           FROM "telemetry_reading" r
-          WHERE r."tenant_id" = $1
-            AND r."imei" = ANY($2::text[])
-            AND r."source_timestamp" >= $3
-            AND r."source_timestamp" <= $4
-            -- Only while a binding had the device on this machine (task QFIX-DEVICES-2):
-            -- a logger moved here mid-window brings none of its earlier readings.
-            AND EXISTS (
-              SELECT 1 FROM "signal_binding_version" b
-               WHERE b."tenant_id" = r."tenant_id" AND b."imei" = r."imei"
-                 AND b."source_system" = $5 AND b."external_id" = $6
-                 AND b."is_primary" AND b."status" = 'active'
-                 AND r."source_timestamp" >= b."valid_from"
-                 AND (b."valid_to" IS NULL OR r."source_timestamp" < b."valid_to"))
-            -- Inside an operating period, when there is a schedule to say what that is.
-            AND ($7::timestamptz[] IS NULL OR EXISTS (
-              SELECT 1 FROM unnest($7::timestamptz[], $8::timestamptz[]) AS p(s, e)
-               WHERE r."source_timestamp" >= p.s AND r."source_timestamp" < p.e))
-          GROUP BY "signal"`,
-        [scope.tenantId, imeis, from, now, target.sourceSystem, target.externalId,
-          periods && periods.map((p) => p.start), periods && periods.map((p) => p.end)],
+      const rows: AggregateRow[] = await store.baselineAggregates(
+        m, scope.tenantId, imeis, from, now, { sourceSystem: target.sourceSystem, externalId: target.externalId }, periods,
       );
 
       // A signal with no operating reading in the window has no baseline. Left in place,

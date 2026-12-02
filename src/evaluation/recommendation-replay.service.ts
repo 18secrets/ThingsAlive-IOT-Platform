@@ -16,6 +16,9 @@ import { WorkOrder } from '../work/entities/work-order.entity';
 import { EvalDataset, EvalResult, EvalRun, EvalStatus } from './evaluation.entities';
 import { DEFAULT_BUDGET_SECONDS, DEFAULT_BUDGET_SERIES, EVAL_LOCK_KEYS, EvalSummary } from './evaluation.service';
 import { agreement, coverageHonesty, grounding, SelectionTally, selectedMode, Vocabulary } from './replay-scoring';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** Bumped when the replay's scoring changes, so two runs' numbers are known to be comparable or not. */
 export const REPLAY_SCORER_VERSION = 'qeval1c-1';
@@ -303,10 +306,6 @@ export class RecommendationReplayService {
   private async anySimulated(machines: Machine[], from: Date, to: Date): Promise<boolean> {
     const tenants = [...new Set(machines.map((k) => k.tenantId))];
     if (!tenants.length) return false;
-    const rows = await withEvalSession(this.ds, { spanning: 'recommendation replay: is the dataset seeded' }, (m) => m.query(`
-      SELECT 1 FROM "telemetry_reading"
-       WHERE "tenant_id" = ANY($1) AND "source" = 'simulated' AND "source_timestamp" >= $2 AND "source_timestamp" < $3
-       LIMIT 1`, [tenants, from, to]));
-    return rows.length > 0;
+    return withEvalSession(this.ds, { spanning: 'recommendation replay: is the dataset seeded' }, (m) => store.anySimulated(m, tenants, from, to));
   }
 }

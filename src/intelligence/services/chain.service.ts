@@ -4,12 +4,14 @@ import { RequestScope } from '../../auth/types/request-scope';
 import { EquipmentProfile } from '../../equipment/equipment-profile.entity';
 import { Sample } from '../../prediction/services/influence';
 import { withTenantId, withTenantSession } from '../../scope/tenant-session';
-import { TelemetryReading } from '../../telemetry/telemetry-reading.entity';
 import { CausalChainDefinition } from '../entities/causal-chain.entity';
 import {
   CausalChain, ChainDiagnosis, ChainNode, ChainProjection,
   diagnoseChain, projectChain, topologicalOrder,
 } from './causal-chain';
+import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** How far back to read telemetry when diagnosing. One shift plus the longest lag. */
 export const DIAGNOSIS_WINDOW_HOURS = 12;
@@ -257,27 +259,10 @@ export class ChainService {
   ): Promise<Sample[]> {
     const since = new Date(now.getTime() - DIAGNOSIS_WINDOW_HOURS * 3600_000);
     return withTenantSession(this.ds, scope, async (m) => {
-      const rows = await m.query(
-        // Machine to device to reading, through the bindings (task QFIX-DEVICES-2): a
-        // reading counts for this machine only while a binding had its device here, so
-        // a logger moved off it last week stops speaking for it from the move.
-        // `sensor_map_projection.external_id` is the upstream *measurement* id, never
-        // the machine's, and `device_projection` is where 1.0 thinks a device is.
-        `SELECT r."signal", r."value", r."source_timestamp"
-           FROM "telemetry_reading" r
-          WHERE r."tenant_id" = $1
-            AND EXISTS (
-              SELECT 1 FROM "signal_binding_version" b
-               WHERE b."tenant_id" = r."tenant_id" AND b."imei" = r."imei"
-                 AND b."source_system" = $2 AND b."external_id" = $3
-                 AND b."is_primary" AND b."status" = 'active'
-                 AND r."source_timestamp" >= b."valid_from"
-                 AND (b."valid_to" IS NULL OR r."source_timestamp" < b."valid_to"))
-            AND r."source_timestamp" >= $4
-          ORDER BY r."source_timestamp" DESC
-          LIMIT ${SAMPLE_CAP}`,
-        [scope.tenantId, ref.sourceSystem, ref.externalId, since],
-      );
+      // Machine to device to reading, through the bindings (task QFIX-DEVICES-2): a
+      // reading counts for this machine only while a binding had its device here, so
+      // a logger moved off it last week stops speaking for it from the move.
+      const rows = await store.boundSince<Record<string, unknown>>(m, scope.tenantId, ref, since, SAMPLE_CAP);
       return rows.map((r: Record<string, unknown>) => ({
         signal: String(r.signal),
         value: Number(r.value),

@@ -198,7 +198,7 @@ export class SignalBindingService {
    * partially satisfied by fewer bindings than `min_count` needs more mapping,
    * not a fresh one (`mapping_required`). `stale` and `no_readings` are reserved
    * for a later, telemetry-aware slice: this service only ever looks at
-   * `signal_binding_version`, never `telemetry_reading`, so it can state that a
+   * `signal_binding_version`, never the telemetry store, so it can state that a
    * binding is missing but not that a bound signal has gone quiet — `stale`, per
    * the contract, is a binding that exists AND a sensor that has gone silent, a
    * different fact from nothing being bound right now.

@@ -9,6 +9,9 @@ import { MAX_BACKFILL_MONTHS } from '../telemetry/telemetry.service';
 import {
   FUTURE_SKEW_MS, MAX_LISTED_REFUSALS, parseInstant, parseValue, readRows, RefusalReason, RowRefusal, sameUnit,
 } from './readings-csv';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /**
  * Uploaded history is `replayed`: a deliberate load of the past, not what a logger sent.
@@ -82,17 +85,10 @@ export class ReadingsImportService {
       let n = 0;
       for (let i = 0; i < valid.length; i += INSERT_CHUNK) {
         const chunk = valid.slice(i, i + INSERT_CHUNK);
-        const rows: unknown[] = await m.query(
-          `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-             SELECT $1, imei, signal, value, unit, ts, $2, $3
-               FROM unnest($4::text[], $5::text[], $6::double precision[], $7::text[], $8::timestamptz[])
-                    AS r(imei, signal, value, unit, ts)
-           ON CONFLICT DO NOTHING
-           RETURNING 1`,
-          [scope.tenantId, now, IMPORT_SOURCE, chunk.map((v) => v.imei), chunk.map((v) => v.signal),
-            chunk.map((v) => v.value), chunk.map((v) => v.unit), chunk.map((v) => v.at.toISOString())],
-        );
-        n += rows.length;
+        n += await store.insertImported(m, scope.tenantId, now, IMPORT_SOURCE, {
+          imeis: chunk.map((v) => v.imei), signals: chunk.map((v) => v.signal), values: chunk.map((v) => v.value),
+          units: chunk.map((v) => v.unit), at: chunk.map((v) => v.at.toISOString()),
+        });
       }
       return n;
     });
@@ -180,19 +176,14 @@ export class ReadingsImportService {
     return { report, valid };
   }
 
-  /** Valid rows already in the table, by the dedupe key, so the plan says what apply would add. */
+  /** Valid rows already stored, by the dedupe key, so the plan says what apply would add. */
   private async countStored(m: EntityManager, tenantId: string, valid: Valid[]): Promise<number> {
     let n = 0;
     for (let i = 0; i < valid.length; i += INSERT_CHUNK) {
       const chunk = valid.slice(i, i + INSERT_CHUNK);
-      const [row] = await m.query(
-        `SELECT count(*)::int AS n
-           FROM unnest($2::text[], $3::text[], $4::timestamptz[]) AS k(imei, signal, ts)
-          WHERE EXISTS (SELECT 1 FROM "telemetry_reading" r
-                         WHERE r."tenant_id" = $1 AND r."imei" = k.imei AND r."signal" = k.signal AND r."source_timestamp" = k.ts)`,
-        [tenantId, chunk.map((v) => v.imei), chunk.map((v) => v.signal), chunk.map((v) => v.at.toISOString())],
+      n += await store.countStored(
+        m, tenantId, chunk.map((v) => v.imei), chunk.map((v) => v.signal), chunk.map((v) => v.at.toISOString()),
       );
-      n += row.n;
     }
     return n;
   }

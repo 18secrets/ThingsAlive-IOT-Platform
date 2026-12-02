@@ -6,14 +6,13 @@ import { ProjectionRejection } from './entities/projection-rejection.entity';
 import { SensorMapProjection } from './entities/sensor-map-projection.entity';
 import { TenantMap } from './entities/tenant-map.entity';
 import { ProjectionService } from './services/projection.service';
-import { TelemetryReading } from '../telemetry/telemetry-reading.entity';
 import { TelemetryService } from '../telemetry/telemetry.service';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([
       EquipmentProjection, DeviceProjection, SensorMapProjection,
-      TenantMap, ProjectionRejection, TelemetryReading,
+      TenantMap, ProjectionRejection,
     ]),
   ],
   providers: [ProjectionService, TelemetryService],
