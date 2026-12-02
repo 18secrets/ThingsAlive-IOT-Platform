@@ -831,6 +831,49 @@ had none. `src/machine-health/health-score.ts`.
 - Bands-only was set aside because the guide's field is a number; risk-only because a
   machine with an open critical alert and no prediction would score 100.
 
+## D64 — Hot telemetry moves to GridDB; everything else stays in Postgres
+
+Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres entirely).
+**Amends D13 and D14** for `telemetry_reading` only. D09/D47, D11 and every table that
+2.0 owns are untouched.
+
+- **What moves:** raw readings, `(tenant, imei, signal, source_timestamp) → value, unit,
+  received_at, source`. Nothing else. Users, tenants, equipment, bindings, outcomes, the
+  outbox, vectors and archive bookkeeping stay in Postgres.
+- **Why:** query speed on time ranges, storage size, ingest headroom, and expiry without
+  partition maintenance. D12 and D13 measured that today's volume does not strain Postgres
+  on speed, so speed and ingest are a bet on growth, not a fix for a fault. **The cutover
+  is gated on a benchmark** (task QGDB1) against the partitioned table on the same data;
+  if GridDB does not win on the numbers it is meant to win on, this decision is reopened,
+  not quietly carried.
+- **Why not all of Postgres:** GridDB has no foreign keys, CHECK constraints, triggers,
+  row-level security or `SELECT … FOR UPDATE`, and a transaction covers one container.
+  The import-batch lock, the integrity rules this repo keeps in the database, and G01's
+  RLS would all become service checks, which lose to a concurrent write.
+- **Shape:** one TimeSeries container per series, named
+  `tr_<tenant>_<imei>_<signal>` (sanitised), row key `source_timestamp`. The row key is
+  the dedupe index: a re-sent reading overwrites itself, so late arrivals and logger
+  backlogs stay idempotent without a unique index.
+- **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
+  container name and is resolved on the server (G01); no caller ever supplies a container
+  name. A test reads another tenant's series and expects nothing back.
+- **One port, no cross-database joins.** Every reader goes through a
+  `TelemetryStore` interface; nothing outside `src/telemetry` names the table or the
+  container. The SQL that joins `telemetry_reading` today is rewritten as read-then-join
+  in the service, bounded by the window it already has.
+- **Not atomic with Postgres.** A reading and the watermark that follows it are now in two
+  databases. Order is: write to GridDB, then advance the watermark in Postgres. A crash
+  between them re-sends readings, which the row key absorbs; the reverse order could skip
+  readings, so it is refused.
+- **D14 still holds.** 90 days hot; export to Parquet per tenant prefix, verify count and
+  checksum, then expire. GridDB's row expiry replaces `DROP TABLE` on a partition, and
+  only after the export for that window is verified.
+- **Client:** `griddb-node-api`, approved by name 2026-12-02. It needs the GridDB C client
+  in the image; that is part of the first task, not discovered at deploy.
+- **Cutover runs dual-write first.** Postgres stays the source of reads until the
+  comparison holds for a full shift cycle; then reads flip behind a flag; then the
+  partitions age out under D14. No migration deletes `telemetry_reading`.
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.
