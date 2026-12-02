@@ -12,6 +12,12 @@ import { TelemetryArchive } from './telemetry-archive.entity';
 
 /** D14: raw readings stay hot this long; a month is archived once all of it is older. */
 export const HOT_DAYS = 90;
+/**
+ * The shortest window TELEMETRY_HOT_DAYS may ask for (D64). Under it the setting is
+ * refused, not clamped: "6" typed for "60" would otherwise archive two months early,
+ * and a refused pass archives nothing, which is the side to fail on.
+ */
+export const MIN_HOT_DAYS = 31;
 const CHUNK = 20_000;
 const DAY = 86_400_000;
 
@@ -60,12 +66,26 @@ export interface ArchiveRunResult {
   months: { month: string; archived: { tenantId: string; rows: number; part: number }[]; dropped: number | null; error?: string }[];
 }
 
+/**
+ * How long raw readings stay hot here (D64): D14's 90 days unless TELEMETRY_HOT_DAYS says
+ * otherwise. Read per pass, so a changed setting needs no new code path to take effect.
+ */
+export function hotDays(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TELEMETRY_HOT_DAYS?.trim();
+  if (!raw) return HOT_DAYS;
+  const days = Number(raw);
+  if (!Number.isInteger(days) || days < MIN_HOT_DAYS) {
+    throw new Error(`TELEMETRY_HOT_DAYS="${raw}" is not a whole number of days of at least ${MIN_HOT_DAYS}; nothing archived.`);
+  }
+  return days;
+}
+
 const monthKey = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 const nextMonth = (d: Date) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
 
 /**
- * Telemetry older than 90 days, out to Parquet and out of the database (task QARCH1,
- * D14, D24) — a budget control, not hygiene.
+ * Telemetry past its hot window (D14's 90 days, or TELEMETRY_HOT_DAYS), out to Parquet and
+ * out of the database (task QARCH1, D14, D24, D64) — a budget control, not hygiene.
  *
  * Per month, per account: export the account's rows to its own prefix, read the object
  * back and check row count and checksum, and record it verified. Then ask the database
@@ -80,15 +100,15 @@ export class TelemetryArchiveService {
 
   constructor(private readonly ds: DataSource, @Inject(ARCHIVE_STORAGE) private readonly storage: ArchiveStorage) {}
 
-  /** Partitions whose whole month ended more than 90 days before `now` (D14.4). */
+  /** Partitions whose whole month ended more than the hot window before `now` (D14.4, D64). */
   async eligibleMonths(now = new Date()): Promise<Date[]> {
+    const cutoff = now.getTime() - hotDays() * DAY;
     const rows: { name: string }[] = await this.ds.query(
       `SELECT c.relname AS name FROM pg_inherits i
          JOIN pg_class c ON c.oid = i.inhrelid
          JOIN pg_class p ON p.oid = i.inhparent
         WHERE p.relname = 'telemetry_reading' ORDER BY 1`,
     );
-    const cutoff = now.getTime() - HOT_DAYS * DAY;
     return rows
       .map((r) => /^telemetry_reading_(\d{4})_(\d{2})$/.exec(r.name))
       .filter((m): m is RegExpExecArray => !!m)
@@ -98,7 +118,7 @@ export class TelemetryArchiveService {
 
   async run(now = new Date()): Promise<ArchiveRunResult> {
     if (!this.storage.configured) {
-      this.logger.warn('No ARCHIVE_S3_* configuration: telemetry past 90 days stays in the database.');
+      this.logger.warn('No ARCHIVE_S3_* configuration: telemetry past its hot window stays in the database.');
       return { status: 'not_configured', months: [] };
     }
     const result: ArchiveRunResult = { status: 'ran', months: [] };
