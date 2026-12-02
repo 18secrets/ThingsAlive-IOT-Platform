@@ -1,0 +1,9 @@
+{
+  "name": "griddb-bench",
+  "private": true,
+  "description": "QGDB1: telemetry_reading on partitioned Postgres vs GridDB, same data. Runs in Docker; not part of the app build.",
+  "dependencies": {
+    "griddb-node-api": "0.8.6",
+    "pg": "8.23.0"
+  }
+}
