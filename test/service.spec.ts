@@ -9,7 +9,7 @@ import { runTenantSpanning } from '../src/scope/tenant-session';
 import { ServiceForecastService } from '../src/service/services/service-forecast.service';
 import { computeDutyCycle } from '../src/utilization/services/duty-cycle';
 import { UtilizationService } from '../src/utilization/services/utilization.service';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
 
 /**
@@ -115,6 +115,7 @@ describeDb('service forecast', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     service = new ServiceForecastService(ds);
     utilization = new UtilizationService(ds);

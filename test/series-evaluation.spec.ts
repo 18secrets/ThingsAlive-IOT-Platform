@@ -15,7 +15,7 @@ import { SignalBindingVersion } from '../src/signal-binding/entities/signal-bind
 import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -36,6 +36,7 @@ describeDb('QCE2.1: series evaluation', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     evaluator = new KpiEvaluatorService(ds, new SignalBindingService(ds));
   }, 30_000);

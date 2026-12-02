@@ -11,7 +11,7 @@ import { PredictionService } from '../src/prediction/services/prediction.service
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
 
 /**
@@ -44,6 +44,7 @@ describeDb('prediction runtime', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     // The fixtures are pinned to August–September 2026, but the migration only builds
     // partitions from two months before the day it runs, so a fresh database stops
     // covering them as the calendar moves on. Build the fixture months explicitly.
