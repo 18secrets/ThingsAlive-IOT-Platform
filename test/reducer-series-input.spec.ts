@@ -9,7 +9,7 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 
 const HOUR = 3_600_000;
 const SIGNALS = [{ signal: 'coolant_temp_c', unit: 'degC' }, { signal: 'oil_pressure_kpa', unit: 'kPa' }];
@@ -72,6 +72,7 @@ describeDb('a plan stored before the rule', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     evaluator = new KpiEvaluatorService(ds, new SignalBindingService(ds));
 

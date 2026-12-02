@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, Check, Pencil, Trash2, Undo2, X } from 'lucide-react';
 import { SelectPicker } from 'rsuite';
@@ -31,6 +31,19 @@ export function draftShape(d: ZoneDraft): GeofenceShape | null {
   return { type: 'Polygon', coordinates: [[...d.points, d.points[0]]] };
 }
 
+/**
+ * A saved shape as a draft, so editing starts from the fence as it is rather than from
+ * nothing. A polygon's closing point is dropped: draftShape closes the ring again.
+ */
+export function shapeDraft(shape: GeofenceShape): ZoneDraft {
+  if (shape.type === 'Circle') return { mode: 'circle', points: [shape.center], radiusM: shape.radiusM, widthM: 50 };
+  if (shape.type === 'Corridor') return { mode: 'corridor', points: [...shape.path], radiusM: 150, widthM: shape.widthM };
+  const ring = shape.coordinates[0] ?? [];
+  const open = ring.length > 1 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1]
+    ? ring.slice(0, -1) : ring;
+  return { mode: 'polygon', points: [...open], radiusM: 150, widthM: 50 };
+}
+
 const codeFrom = (name: string) =>
   name.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 40) || 'ZONE';
 
@@ -59,6 +72,30 @@ export const DrawZonePanel: React.FC<{
   const [classSlug, setClassSlug] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
+  // The saved zone being reshaped, with the shape it had when editing began. Its code and
+  // target are fixed by the database, so editing offers only kind and shape.
+  const [editing, setEditing] = useState<{ zone: GeofenceZoneRecord; before: string } | null>(null);
+  const formRef = useRef<HTMLDivElement>(null);
+
+  const stopEditing = () => { setEditing(null); setKind('restricted'); };
+  // The page drops the draft when the site changes; and a zone deleted, or no longer on this
+  // site, cannot be saved to. Either way the edit is over.
+  useEffect(() => {
+    if (editing && (!draft || !zones.some((z) => z.id === editing.zone.id))) {
+      stopEditing();
+      if (draft) onDraft(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, zones, editing]);
+
+  const startEditing = (z: GeofenceZoneRecord) => {
+    const d = shapeDraft(z.shape);
+    setError(undefined);
+    setKind(z.kind);
+    setEditing({ zone: z, before: JSON.stringify(draftShape(d)) });
+    onDraft(d);
+    formRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+  };
 
   const classes = useMemo(
     () => [...new Set(machines.map((m) => m.equipmentClassSlug).filter((c): c is string => !!c))].sort(),
@@ -82,15 +119,25 @@ export const DrawZonePanel: React.FC<{
 
   const shape = draft ? draftShape(draft) : null;
   const needs = draft ? Math.max(0, MIN_POINTS[draft.mode] - draft.points.length) : 0;
-  const ready = !!shape && (target === 'site-boundary' || !!name.trim())
-    && (target !== 'equipment' || !!machineKey) && (target !== 'equipment-class' || !!classSlug);
+  const ready = !!shape && (!!editing || ((target === 'site-boundary' || !!name.trim())
+    && (target !== 'equipment' || !!machineKey) && (target !== 'equipment-class' || !!classSlug)));
+  // Sent only when it moved: an unchanged polygon keeps any holes it was given through the
+  // API, which this drawing tool cannot make and must not silently drop.
+  const shapeChanged = !!editing && JSON.stringify(shape) !== editing.before;
+  const unchanged = !!editing && !shapeChanged && kind === editing.zone.kind;
 
   const save = async () => {
     if (!shape) return;
     setSaving(true);
     setError(undefined);
     try {
-      if (target === 'site-boundary') {
+      if (editing) {
+        await apiUpdateGeofence(editing.zone.id, {
+          ...(kind !== editing.zone.kind ? { kind } : {}),
+          ...(shapeChanged ? { shape } : {}),
+        });
+        stopEditing();
+      } else if (target === 'site-boundary') {
         if (shape.type !== 'Polygon') throw new Error(t('geofence.draw.boundaryPolygon'));
         await apiSetPlantBoundary(site.id, shape);
       } else {
@@ -103,7 +150,8 @@ export const DrawZonePanel: React.FC<{
         });
       }
       onDraft(null);
-      setName('');
+      // The new-zone name is left as typed when an edit is saved: it belongs to another zone.
+      if (!editing) setName('');
       onChanged();
     } catch (err) {
       setError(err instanceof ApiError || err instanceof Error ? err.message : t('geofence.draw.saveFailed'));
@@ -120,12 +168,28 @@ export const DrawZonePanel: React.FC<{
     return (m?.name ?? z.externalId ?? '').split(' · ')[0];
   };
 
+  // Editing a zone is never editing the site boundary, whatever the new-zone form had chosen.
+  const boundary = !editing && target === 'site-boundary';
+
   return (
     <div className="space-y-3">
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-3 text-sm">
-        <div className="font-semibold text-slate-700 dark:text-slate-200">{t('geofence.draw.title', { site: site.name })}</div>
+      <div ref={formRef} className={`rounded-lg border bg-white dark:bg-slate-900 p-3 space-y-3 text-sm ${editing
+        ? 'border-sky-500 dark:border-sky-600' : 'border-slate-200 dark:border-slate-800'}`}>
+        <div className="font-semibold text-slate-700 dark:text-slate-200 break-words">
+          {editing ? t('geofence.draw.editTitle', { name: editing.zone.name }) : t('geofence.draw.title', { site: site.name })}
+        </div>
 
-        {target !== 'site-boundary' && (
+        {editing && (
+          <div className="rounded-md bg-slate-50 dark:bg-slate-800/60 px-2.5 py-2 text-xs text-slate-500 dark:text-slate-400 space-y-1">
+            <div className="text-slate-700 dark:text-slate-200 break-words">
+              {t('geofence.draw.editFixed', { target: targetLabel(editing.zone) })}
+            </div>
+            <div className="font-mono text-slate-700 dark:text-slate-200 break-all">{t('geofence.draw.code', { code: editing.zone.code })}</div>
+            <div>{t('geofence.draw.editFixedWhy')}</div>
+          </div>
+        )}
+
+        {!editing && target !== 'site-boundary' && (
           <div>
             <label className={labelClass} htmlFor="zone-name">{t('geofence.draw.name')}</label>
             <input id="zone-name" className={inputClass} value={name} maxLength={80}
@@ -134,29 +198,31 @@ export const DrawZonePanel: React.FC<{
           </div>
         )}
 
-        <div>
-          <label className={labelClass} htmlFor="zone-target">{t('geofence.draw.appliesTo')}</label>
-          <SelectPicker
-            id="zone-target" block cleanable={false} searchable={false} value={target}
-            onChange={(v) => v && chooseTarget(v as Target)}
-            data={(['plant', 'equipment', 'equipment-class', 'account', 'site-boundary'] as Target[])
-              .map((v) => ({ value: v, label: t(`geofence.draw.target.${v}`) }))}
-          />
-        </div>
-        {target === 'equipment' && (
+        {!editing && (
+          <div>
+            <label className={labelClass} htmlFor="zone-target">{t('geofence.draw.appliesTo')}</label>
+            <SelectPicker
+              id="zone-target" block cleanable={false} searchable={false} value={target}
+              onChange={(v) => v && chooseTarget(v as Target)}
+              data={(['plant', 'equipment', 'equipment-class', 'account', 'site-boundary'] as Target[])
+                .map((v) => ({ value: v, label: t(`geofence.draw.target.${v}`) }))}
+            />
+          </div>
+        )}
+        {!editing && target === 'equipment' && (
           <SelectPicker
             block placeholder={t('geofence.draw.pickMachine')} value={machineKey} onChange={setMachineKey}
             data={machines.map((m) => ({ value: `${m.sourceSystem}/${m.externalId}`, label: `${(m.name ?? m.externalId).split(' · ')[0]} · ${m.externalId}` }))}
           />
         )}
-        {target === 'equipment-class' && (
+        {!editing && target === 'equipment-class' && (
           <SelectPicker
             block searchable={false} placeholder={t('geofence.draw.pickType')} value={classSlug} onChange={setClassSlug}
             data={classes.map((c) => ({ value: c, label: c }))}
           />
         )}
 
-        {target !== 'site-boundary' && (
+        {!boundary && (
           <div>
             <span className={labelClass}>{t('geofence.draw.kindLabel')}</span>
             <div className="grid grid-cols-3 gap-1.5">
@@ -175,7 +241,7 @@ export const DrawZonePanel: React.FC<{
         <div>
           <span className={labelClass}>{t('geofence.draw.shapeLabel')}</span>
           <div className="flex flex-wrap gap-1.5">
-            {(kind === 'corridor' && target !== 'site-boundary' ? ['corridor'] : target === 'site-boundary' ? ['polygon'] : ['circle', 'polygon'])
+            {(boundary ? ['polygon'] : kind === 'corridor' ? ['corridor'] : ['circle', 'polygon'])
               .map((m) => (
                 <button key={m} type="button" onClick={() => start(m as DraftMode)}
                   className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium ${draft?.mode === m
@@ -215,15 +281,17 @@ export const DrawZonePanel: React.FC<{
 
         {draft && (
           <div className="flex flex-wrap gap-2">
-            <button type="button" disabled={!ready || saving} onClick={save}
+            <button type="button" disabled={!ready || unchanged || saving} onClick={save}
               className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 hover:bg-sky-700 disabled:opacity-50 px-3 py-1.5 text-sm font-medium text-white">
-              <Check className="w-4 h-4" />{saving ? t('geofence.draw.saving') : target === 'site-boundary' ? t('geofence.draw.saveBoundary') : t('geofence.draw.save')}
+              <Check className="w-4 h-4" />{saving ? t('geofence.draw.saving')
+                : editing ? t('geofence.draw.saveChanges')
+                  : boundary ? t('geofence.draw.saveBoundary') : t('geofence.draw.save')}
             </button>
             <button type="button" disabled={!draft.points.length} onClick={() => onDraft({ ...draft, points: draft.points.slice(0, -1) })}
               className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-sm text-slate-600 dark:text-slate-300 disabled:opacity-50">
               <Undo2 className="w-4 h-4" />{t('geofence.draw.undo')}
             </button>
-            <button type="button" onClick={() => { onDraft(null); setError(undefined); }}
+            <button type="button" onClick={() => { onDraft(null); setError(undefined); if (editing) stopEditing(); }}
               className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-sm text-slate-600 dark:text-slate-300">
               <X className="w-4 h-4" />{t('geofence.draw.cancel')}
             </button>
@@ -239,7 +307,10 @@ export const DrawZonePanel: React.FC<{
           <p className="px-3 py-3 text-xs text-slate-500 dark:text-slate-400">{t('geofence.draw.noZones')}</p>
         ) : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-            {zones.map((z) => <ZoneRow key={z.id} zone={z} targetText={targetLabel(z)} onChanged={onChanged} />)}
+            {zones.map((z) => (
+              <ZoneRow key={z.id} zone={z} targetText={targetLabel(z)} onChanged={onChanged}
+                editing={editing?.zone.id === z.id} onEdit={() => startEditing(z)} />
+            ))}
           </ul>
         )}
       </div>
@@ -248,7 +319,9 @@ export const DrawZonePanel: React.FC<{
 };
 
 /** One zone: rename, switch on or off, delete with an in-page confirmation. */
-const ZoneRow: React.FC<{ zone: GeofenceZoneRecord; targetText: string; onChanged: () => void }> = ({ zone, targetText, onChanged }) => {
+const ZoneRow: React.FC<{
+  zone: GeofenceZoneRecord; targetText: string; onChanged: () => void; editing: boolean; onEdit: () => void;
+}> = ({ zone, targetText, onChanged, editing: reshaping, onEdit }) => {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(zone.name);
@@ -272,7 +345,7 @@ const ZoneRow: React.FC<{ zone: GeofenceZoneRecord; targetText: string; onChange
   };
 
   return (
-    <li className={`px-3 py-2 text-sm space-y-1.5 ${zone.enabled ? '' : 'opacity-60'}`}>
+    <li className={`px-3 py-2 text-sm space-y-1.5 ${zone.enabled ? '' : 'opacity-60'} ${reshaping ? 'bg-sky-50 dark:bg-sky-950/30' : ''}`}>
       <div className="flex items-center justify-between gap-2">
         {editing ? (
           <input aria-label={t('geofence.draw.name')} className={inputClass} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
@@ -294,6 +367,7 @@ const ZoneRow: React.FC<{ zone: GeofenceZoneRecord; targetText: string; onChange
         ) : (
           <SmallButton onClick={() => setEditing(true)}>{t('geofence.draw.rename')}</SmallButton>
         )}
+        <SmallButton disabled={busy || reshaping} onClick={onEdit}><Pencil className="w-3.5 h-3.5" />{t('geofence.draw.editShape')}</SmallButton>
         <SmallButton disabled={busy} onClick={() => run(() => apiUpdateGeofence(zone.id, { enabled: !zone.enabled }))}>
           {zone.enabled ? t('geofence.draw.switchOff') : t('geofence.draw.switchOn')}
         </SmallButton>

@@ -6,6 +6,7 @@ import { EntityManager, In, Repository } from 'typeorm';
 import { RequestScope } from '../../auth/types/request-scope';
 import { assignDefined } from '../../common/assign-defined';
 import { compileClassFormulas } from '../formula/formula-compiler';
+import { classSlugProblem } from '../class-slug';
 import {
   checkDimensions, checkSuspiciousBindings, substituteExpression,
 } from '../formula/named-formula-binding';
@@ -96,6 +97,10 @@ export class CatalogAuthoringService {
     if (await this.classes.findOne({ where: { slug } })) {
       throw new BadRequestException(`Template "${slug}" already exists. Edit it to create a new version.`);
     }
+    // Said here in words; the database refuses it too (1766700000000-ClassSlugShape),
+    // where it would reach the form as a bare 500.
+    const slugProblem = classSlugProblem(slug);
+    if (slugProblem) throw new BadRequestException(`The machine type ${slugProblem}.`);
     await this.requireSaneSignals(draft.expectedSignals ?? []);
     this.logger.log(`${scope.userId} created template class "${slug}".`);
     // The jsonb is still written (deprecated, task QREC0a); the rows are what is read.

@@ -13,7 +13,7 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
-import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb, undoMigrationNamed } from './db';
 
 const HOUR = 3_600_000;
 const MIGRATION = 'SiteBoundary1758600000000';
@@ -107,6 +107,7 @@ describeDb('QGEO1: boundaries and evaluation', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     plants = new PlantService(ds);
     evaluator = new KpiEvaluatorService(ds, new SignalBindingService(ds));
@@ -220,5 +221,6 @@ describeDb('QGEO1: boundaries and evaluation', () => {
     );
     expect(n).toBe(0);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
   });
 });

@@ -17,7 +17,7 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { createApp } from '../src/main';
 import { PageService } from '../src/page/page.service';
 import { runTenantSpanning } from '../src/scope/tenant-session';
-import { createTestDataSource, describeDb } from './db';
+import { createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -55,6 +55,7 @@ describeDb('forecast routes: every declared signal, the page\'s answer, scoped',
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     process.env.AUTH_JWT_SECRET = SECRET;
     process.env.AUTH_JWT_ISSUER = ISSUER;
     process.env.AUTH_TENANT_CLAIM = 'client_id';

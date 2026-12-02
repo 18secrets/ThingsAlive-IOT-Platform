@@ -11,7 +11,7 @@ import { SignalBindingVersion } from '../src/signal-binding/entities/signal-bind
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
-import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 
 const HOUR = 3_600_000;
 const SIGNALS = [
@@ -109,6 +109,7 @@ describeDb('QCE5: evaluating comparisons', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     evaluator = new KpiEvaluatorService(ds, new SignalBindingService(ds));
   }, 30_000);
