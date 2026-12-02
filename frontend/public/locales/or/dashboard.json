@@ -233,7 +233,7 @@
     "due": "ଦେୟ {{date}}",
     "compliance": "ଅନୁପାଳନ",
     "shieldCell": "{{category}}: {{status}}",
-    "thisWeekOee": "ଏହି ସପ୍ତାହ (OEE)",
+    "last7DaysOee": "ଗତ 7 ଦିନ (OEE)",
     "costParams": "ଏହି ମେସିନ୍‌ର ଖର୍ଚ୍ଚ ପାରାମିଟର",
     "notSet": "ସେଟ୍ ହୋଇନାହିଁ"
   },

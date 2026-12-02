@@ -831,6 +831,122 @@ had none. `src/machine-health/health-score.ts`.
 - Bands-only was set aside because the guide's field is a number; risk-only because a
   machine with an open critical alert and no prediction would score 100.
 
+## D64 — Dev keeps two months of telemetry; D14's 90 days stays the default
+
+On 30 November Dev's 10 GB Postgres volume filled and the database stopped. The archive
+pass (D14) was never switched on there, so every monthly partition since April was still
+in place, and November's alone was 4.3 GB. The volume was grown to 30 GB; this is the
+part that keeps it from filling again.
+
+- **The hot window is a setting, D14's 90 days unless set.** `TELEMETRY_HOT_DAYS` on the
+  scheduler service. Dev sets 60: the current and previous month stay, older months are
+  archived to Parquet and dropped exactly as D14 describes. Production is unchanged until
+  someone decides otherwise and records it here.
+- **Late arrivals stop being revisable sooner where it is set.** D14.4's revision
+  boundary moves with the window: on Dev an outcome older than ~60 days is final. That is
+  acceptable on Dev and is the reason this is not simply D14 rewritten.
+- **Raw motor logger readings get a window of their own.** `motor_sensor_records` is not
+  partitioned and holds one row per reading; `MOTOR_RECORDS_RETENTION_DAYS` (unset: kept
+  indefinitely) deletes placed readings older than it, daily, in batches. No archive: the
+  one-minute telemetry written from them is the record D14 archives. The motor logger
+  reports (quality, daily totals, CSV) read raw readings, so a range older than the window
+  comes back empty.
+- **The rules are in the database.** `prune_motor_sensor_records` never deletes a reading
+  the motor job has not placed (the job's queue exists nowhere else), refuses a cutoff
+  under 31 days, and is the only way `ta_app` can remove a row. Both settings refuse a
+  value under 31 days instead of clamping it: "6" meant as "60" fails loudly and deletes
+  nothing.
+
+## D65 — Hot telemetry moves to GridDB; everything else stays in Postgres
+
+Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres entirely).
+**Amends D13 and D14** for `telemetry_reading` only. D09/D47, D11 and every table that
+2.0 owns are untouched.
+
+- **What moves:** raw readings, `(tenant, imei, signal, source_timestamp) → value, unit,
+  received_at, source`. Nothing else. Users, tenants, equipment, bindings, outcomes, the
+  outbox, vectors and archive bookkeeping stay in Postgres. So does everything derived
+  from readings — predictions, baselines, forecast samples, shift outcomes, alerts — and
+  any rollup added later: they are small and join to equipment and tenants. What is
+  computed on request (D63's health score, page series, most KPIs) stays computed on
+  request, now reading raw values from GridDB.
+- **Why:** query speed on time ranges, storage size, ingest headroom, and expiry without
+  partition maintenance. D12 and D13 measured that today's volume does not strain Postgres
+  on speed, so speed and ingest are a bet on growth, not a fix for a fault. **The cutover
+  is gated on a benchmark** (task QGDB1) against the partitioned table on the same data;
+  if GridDB does not win on the numbers it is meant to win on, this decision is reopened,
+  not quietly carried.
+- **Why not all of Postgres:** GridDB has no foreign keys, CHECK constraints, triggers,
+  row-level security or `SELECT … FOR UPDATE`, and a transaction covers one container.
+  The import-batch lock, the integrity rules this repo keeps in the database, and G01's
+  RLS would all become service checks, which lose to a concurrent write.
+- **Shape (amended after QGDB1):** one TimeSeries container per series **per month**,
+  named `tr_<tenant>_<imei>_<signal>_<yyyy_mm>` (sanitised), row key `source_timestamp`.
+  The month is in the name because retention drops whole containers (below); a read
+  across a month boundary is two containers, joined in the store port.
+- **Duplicates: the first copy wins, as today (amended after QGDB1).** A GridDB `put` on
+  an existing key overwrites it and reports nothing, so a retry would move `received_at`
+  (the arrival clock G06 preserves) and a corrected resend would replace the value, and
+  ingest could no longer count duplicates. So a batch takes a lock per container, reads
+  the keys already present in its time range, `put`s only the absent ones, and commits.
+  Duplicates are the difference, counted as today. **The lock is a Postgres advisory lock**
+  (`pg_advisory_xact_lock` on the container name), held by the writer's Postgres
+  transaction until it commits, and taken in sorted container order so two writers cannot
+  deadlock. Not a GridDB lock: the Node binding refuses `get(key, forUpdate)`, and a
+  `fetch(true)` row lock let a second writer straight through in testing (QGDB3). Every
+  GridDB write happens inside a Postgres transaction anyway, so the mutex lives where
+  the rest of this repo's integrity rules do. This is the read-then-write CLAUDE.md warns
+  about, made safe by the lock; the mirror's spec proves the lock by failing without it,
+  and runs two overlapping batches together against a real GridDB (one row per
+  timestamp, the first value kept).
+- **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
+  container name and is resolved on the server (G01); no caller ever supplies a container
+  name. A test reads another tenant's series and expects nothing back.
+- **One port, no cross-database joins.** Every reader goes through a
+  `TelemetryStore` interface; nothing outside `src/telemetry` names the table or the
+  container. The SQL that joins `telemetry_reading` today is rewritten as read-then-join
+  in the service, bounded by the window it already has.
+- **Not atomic with Postgres.** A reading and the watermark that follows it are now in two
+  databases. Order is: write to GridDB, then advance the watermark in Postgres. A crash
+  between them re-sends readings, which the row key absorbs; the reverse order could skip
+  readings, so it is refused.
+- **D14 still holds (amended after QGDB1).** 90 days hot; export to Parquet per tenant
+  prefix, verify count and checksum, then `dropContainer` on that month's containers,
+  refused if the export does not match, exactly as `DROP TABLE` on a partition is today.
+  GridDB 5.x refuses row expiry outright (`1007 CM_NOT_SUPPORTED`), and a clock-driven
+  expiry could not wait for a verified export anyway.
+- **Client:** `griddb-node-api`, approved by name 2026-12-02. It needs the GridDB C client
+  in the image; that is part of the first task, not discovered at deploy. x86_64 only.
+  `0.8.6` installs only with `--ignore-scripts` (its published package has no
+  `binding.gyp`), using the prebuilt binary it ships.
+- **What QGDB1 measured** (`docs/ai/evidence/griddb-benchmark.md`, ARM, GridDB
+  emulated): storage 52 bytes per reading against 367 in today's table, about 7× smaller;
+  ingest and reads unproven, because emulated timings settle nothing.
+- **Proceeding without the rest of the gate.** Tapas waived the x86_64 timing run and the
+  narrow-Postgres control on 2026-12-02 and asked for GridDB to receive the data going
+  forward. So speed and ingest remain a bet, not a measured result, and anyone reopening
+  this should start there. Dual-write is what keeps that bet safe: Postgres stays the
+  read source until GridDB has matched it for a shift.
+- **Where it runs:** a new `griddb` service in Railway Development from the official
+  image, with a volume and a start command that rewrites the node's own address on every
+  boot. The image writes its IP into its config only on first start, and Railway gives a
+  redeployed container a new one; QGDB1 hit exactly that failure locally.
+- **Cutover: a short overlap, then Postgres stops holding readings.** Tapas, 2026-12-02:
+  readings are not to live in two places for longer than it takes to prove GridDB. So
+  the order is: GridDB service, then a mirror job that copies every inserted reading into
+  GridDB (a statement trigger fills a queue table, the outbox pattern of D11, so all six
+  writers are covered without touching them), then the read port, then one shift of
+  comparison, then reads flip to GridDB and **writers stop inserting into
+  `telemetry_reading`**. Its partitions then age out under D64's retention. No migration
+  deletes the table.
+- **The trigger cannot fill the disk.** It enqueues only while the mirror's heartbeat is
+  under ten minutes old. A stopped mirror means a gap in GridDB, logged and back-filled,
+  never an unbounded queue (28 Nov's full disk is the failure being avoided).
+- **An email when GridDB stops taking data.** When a mirror pass fails, or the mirror is
+  more than ten minutes behind, the scheduler emails through the existing incident mail
+  (the one motor alerts use, `INCIDENT_NOTIFY_ENABLED`): once on the way down, once on recovery,
+  never once per pass. After the flip the same check moves to the write path.
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.

@@ -233,7 +233,7 @@
     "due": "நிலுவை {{date}}",
     "compliance": "இணக்கம்",
     "shieldCell": "{{category}}: {{status}}",
-    "thisWeekOee": "இந்த வாரம் (OEE)",
+    "last7DaysOee": "கடந்த 7 நாட்கள் (OEE)",
     "costParams": "இந்த இயந்திரத்தின் செலவு அளவுருக்கள்",
     "notSet": "அமைக்கப்படவில்லை"
   },

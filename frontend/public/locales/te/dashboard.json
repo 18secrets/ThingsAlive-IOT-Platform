@@ -233,7 +233,7 @@
     "due": "గడువు {{date}}",
     "compliance": "అనుపాలన",
     "shieldCell": "{{category}}: {{status}}",
-    "thisWeekOee": "ఈ వారం (OEE)",
+    "last7DaysOee": "గత 7 రోజులు (OEE)",
     "costParams": "ఈ యంత్రం ఖర్చు పారామీటర్లు",
     "notSet": "సెట్ చేయలేదు"
   },

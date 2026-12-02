@@ -1,0 +1,40 @@
+# Three containers on one network: GridDB (x86_64 only), Postgres 18 (what Railway runs,
+# not the Mac's 14), and the runner. Both databases get the same CPU and memory caps so
+# neither wins on resources. Volumes are named so sizes can be read with du afterwards.
+name: griddb-bench
+services:
+  griddb:
+    image: griddb/griddb:5.6.0-jammy
+    platform: linux/amd64
+    environment:
+      GRIDDB_CLUSTER_NAME: dockerGridDB
+      GRIDDB_PASSWORD: admin
+      NOTIFICATION_MEMBER: "1"
+    volumes: [griddb-data:/var/lib/gridstore/data]
+    cpus: 2
+    mem_limit: 3g
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: bench
+    volumes: [pg-data:/var/lib/postgresql]
+    cpus: 2
+    mem_limit: 3g
+  runner:
+    build: { context: ., dockerfile: runner.Dockerfile }
+    platform: linux/amd64
+    environment:
+      PG_URL: postgres://postgres:bench@postgres:5432/bench  # scan-allow: throwaway password of the local bench container
+      GRIDDB_CLUSTER: dockerGridDB
+      GRIDDB_MEMBER: griddb:10001
+      BENCH_LABEL: ${BENCH_LABEL:-unlabelled}
+      ASSETS: ${ASSETS:-17}
+      DAYS: ${DAYS:-90}
+      STORES: ${STORES:-pg,griddb}
+    volumes: [./results:/bench/results]
+    depends_on: [griddb, postgres]
+    profiles: [run]
+volumes:
+  griddb-data:
+  pg-data:

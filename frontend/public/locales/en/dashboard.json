@@ -233,7 +233,7 @@
     "due": "due {{date}}",
     "compliance": "Compliance",
     "shieldCell": "{{category}}: {{status}}",
-    "thisWeekOee": "This week (OEE)",
+    "last7DaysOee": "Last 7 days (OEE)",
     "costParams": "Cost parameters for this machine",
     "notSet": "not set"
   },
