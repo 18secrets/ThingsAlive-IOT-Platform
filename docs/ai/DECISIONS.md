@@ -931,6 +931,16 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   clean shift impossible. Two devices' readings of one signal at one instant are in no
   promised order in either store, so a bucket's `first`/`last` between them can differ
   without either being wrong.
+- **History, 2026-12-02: copied beside the queue, not through it.** What Postgres held
+  before the mirror started is copied by `griddb_backfill`, one row per month, requested
+  by the owner with `griddb_backfill_request(from, to)`. Through the queue it would take
+  about fifteen hours on Dev and hold the "ten minutes behind" alert on the whole time.
+  The scheduler copies a chunk after each good mirror pass, through the mirror's own
+  write (container lock, then Postgres's current value, then the catalog), so a revision
+  landing mid-copy still ends as the final value in GridDB. The cursor moves in the
+  copying transaction. A month is `done` only when every series counts the same in both
+  stores up to a horizon two minutes before verifying began, and the series account for
+  the month's whole Postgres total. Otherwise it is `mismatch`, with the series named.
 - **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
   container name and is resolved on the server (G01); no caller ever supplies a container
   name. A test reads another tenant's series and expects nothing back.

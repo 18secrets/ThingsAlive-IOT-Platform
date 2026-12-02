@@ -27,7 +27,7 @@ interface GsModule {
   StoreFactory: { getInstance(): { getStore(props: Record<string, string>): GsStore } };
   ContainerInfo: new (o: Record<string, unknown>) => unknown;
   ContainerType: { TIME_SERIES: unknown };
-  Type: { TIMESTAMP: unknown; DOUBLE: unknown; STRING: unknown };
+  Type: { TIMESTAMP: unknown; DOUBLE: unknown; STRING: unknown; LONG: unknown };
 }
 
 export interface MirrorReading {
@@ -115,7 +115,13 @@ export interface SeriesBackend {
   newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date): Promise<SeriesRow | null>;
 }
 
-export class GridDbTelemetryStore implements TelemetryWriteStore, SeriesBackend {
+/** The history back-fill writes like the mirror and then checks what GridDB holds. */
+export interface BackfillStore extends TelemetryWriteStore {
+  /** Readings in that month's container with `at < before`; 0 when there is no container. */
+  count(key: SeriesKey, month: Date, before: Date): Promise<number>;
+}
+
+export class GridDbTelemetryStore implements BackfillStore, SeriesBackend {
   private store: GsStore | null = null;
   private gs: GsModule | null = null;
 
@@ -179,6 +185,17 @@ export class GridDbTelemetryStore implements TelemetryWriteStore, SeriesBackend 
       `select * where source_timestamp >= TO_TIMESTAMP_MS(${notBefore.getTime()})`
       + ` and source_timestamp <= TO_TIMESTAMP_MS(${notAfter.getTime()}) order by source_timestamp desc limit 1`);
     return row ?? null;
+  }
+
+  async count(key: SeriesKey, month: Date, before: Date): Promise<number> {
+    const { gs, store } = await this.open();
+    const c = await store.getContainer(containerName({ ...key, sourceTimestamp: month }));
+    if (!c) return 0;
+    const rs = await c.query(`select count(*) where source_timestamp < TO_TIMESTAMP_MS(${before.getTime()})`).fetch();
+    // An aggregate comes back as an object answering get(type), not as a row array
+    // (checked against GridDB 5.6 with griddb-node-api 0.8.6).
+    const agg = rs.next() as unknown as { get(t: unknown): number | bigint };
+    return Number(agg.get(gs.Type.LONG));
   }
 
   private async select(key: SeriesKey, month: Date, tql: string): Promise<SeriesRow[]> {

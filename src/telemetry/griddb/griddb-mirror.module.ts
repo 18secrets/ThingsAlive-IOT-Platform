@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { MailModule } from '../../mail/mail.module';
 import { GridDbTelemetryStore, gridDbConfigFromEnv } from './griddb-store';
 import { GRIDDB_WRITE_STORE, GriddbMirrorService } from './griddb-mirror.service';
+import { GriddbBackfillService } from './griddb-backfill.service';
 import { GriddbMirrorScheduler } from './griddb-mirror.scheduler';
 
 /**
@@ -20,8 +21,9 @@ import { GriddbMirrorScheduler } from './griddb-mirror.scheduler';
       },
     },
     GriddbMirrorService,
+    GriddbBackfillService,
     GriddbMirrorScheduler,
   ],
-  exports: [GriddbMirrorService],
+  exports: [GriddbMirrorService, GriddbBackfillService],
 })
 export class GriddbMirrorModule {}
