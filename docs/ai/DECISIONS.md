@@ -839,7 +839,11 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
 
 - **What moves:** raw readings, `(tenant, imei, signal, source_timestamp) → value, unit,
   received_at, source`. Nothing else. Users, tenants, equipment, bindings, outcomes, the
-  outbox, vectors and archive bookkeeping stay in Postgres.
+  outbox, vectors and archive bookkeeping stay in Postgres. So does everything derived
+  from readings — predictions, baselines, forecast samples, shift outcomes, alerts — and
+  any rollup added later: they are small and join to equipment and tenants. What is
+  computed on request (D63's health score, page series, most KPIs) stays computed on
+  request, now reading raw values from GridDB.
 - **Why:** query speed on time ranges, storage size, ingest headroom, and expiry without
   partition maintenance. D12 and D13 measured that today's volume does not strain Postgres
   on speed, so speed and ingest are a bet on growth, not a fix for a fault. **The cutover
