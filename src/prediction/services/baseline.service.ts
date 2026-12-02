@@ -5,9 +5,9 @@ import { canGate, loadOperatingGate } from '../../kpi/services/operating-gate';
 import { withTenantSession } from '../../scope/tenant-session';
 import { boundImeis } from '../../signal-binding/services/signal-binding.service';
 import { BaselineSource, PredictionBaseline } from '../entities/prediction-baseline.entity';
-import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** Thirty days of history is the default reference for a Tier 1 z-score. */
 export const DEFAULT_WINDOW_DAYS = 30;

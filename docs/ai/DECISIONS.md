@@ -914,6 +914,23 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   first copy for a resend, the latest value for a revision the writer meant.
   `griddb_mirror_requeue(since)` re-offers readings for a back-fill (migration
   `1766900000000`).
+- **Reads, 2026-12-02: one port, three modes, a catalog GridDB cannot keep itself.**
+  Every raw-reading read goes through `TelemetryStore` (QGDB2). `TELEMETRY_STORE_READ`
+  picks the store per process: `postgres` (default), `compare` (Postgres answers, GridDB
+  is asked the same and differences are logged with a five-minute tally), `griddb`.
+  An unknown value, or a GridDB mode without the connection, reads Postgres and says so.
+  GridDB cannot list its containers by prefix, so `telemetry_series_month` lists which
+  months of which series it holds, with each month's last arrival. **The mirror writes
+  it**, in its transaction and under its per-container lock, not a trigger on
+  `telemetry_reading`: a trigger would make every ingest statement update a shared row per
+  series, which queues concurrent ingest on one series and can deadlock two that touch
+  series in opposite orders. The catalog is read through the caller's tenant session, so
+  the row-level policy decides what a tenant sees before GridDB is asked. Compare mode
+  cuts each window at now minus two minutes and asks both stores again over the settled
+  part. The mirror's lag is not a difference in the data, and counting it would make a
+  clean shift impossible. Two devices' readings of one signal at one instant are in no
+  promised order in either store, so a bucket's `first`/`last` between them can differ
+  without either being wrong.
 - **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
   container name and is resolved on the server (G01); no caller ever supplies a container
   name. A test reads another tenant's series and expects nothing back.

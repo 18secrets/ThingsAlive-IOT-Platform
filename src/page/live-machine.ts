@@ -1,9 +1,9 @@
 import { EntityManager } from 'typeorm';
 import { LegacyTelemetryReader } from '../legacy/legacy-telemetry.reader';
 import { mappedImeisFor } from '../onboarding/mapped-devices';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /**
  * One machine as it is now (the Live view, 13 Nov 2026): each signal's newest value, how

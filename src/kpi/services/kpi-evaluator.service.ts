@@ -21,11 +21,12 @@ import { BindingSegment, bindingSegments, overlapping, SignalBindingService } fr
 import { classifyFreshness, DEFAULT_STALE_AFTER_SECONDS, resolveStaleAfterSeconds } from '../../signal-binding/services/signal-freshness';
 import { WorkOrder } from '../../work/entities/work-order.entity';
 import { Coverage, EquipmentRef, KpiEnvelope, Readiness, Reason, SeriesPoint } from '../types';
-import { BucketAggregate, TelemetrySegment, TelemetryWindowReader } from './telemetry-window-reader';
+import { BucketAggregate, TelemetrySegment } from './telemetry-window-reader';
 import { loadOperatingGate } from './operating-gate';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { scheduledIntervals } from '../../utilization/services/availability';
 import { MAX_BUCKETS_OVERRIDE, pickBucketSeconds } from './bucketing';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -82,7 +83,7 @@ type EvalResult =
  */
 @Injectable()
 export class KpiEvaluatorService {
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(
     private readonly ds: DataSource,

@@ -14,11 +14,11 @@ import { SensorMapProjection } from '../../projection/entities/sensor-map-projec
 import {
   SignalBindingDiscoveredBy, SignalBindingOrigin, SignalBindingVersion,
 } from '../entities/signal-binding-version.entity';
-import { TelemetryWindowReader } from '../../kpi/services/telemetry-window-reader';
 import {
   chainForEquipment, ParameterRow, resolveFromRows, tenantStaleAfterSeconds,
 } from '../../parameters/services/parameter-resolution';
 import { resolveStaleAfterSeconds } from './signal-freshness';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
 /**
  * The contract's `missing_inputs.reason` enum. `unbound` and `mapping_required`
@@ -182,7 +182,7 @@ async function coverageRequirements(
 
 @Injectable()
 export class SignalBindingService {
-  private readonly telemetryReader = new TelemetryWindowReader();
+  private readonly telemetryReader = telemetry;
 
   constructor(private readonly ds: DataSource) {}
 

@@ -2,9 +2,9 @@ import { DataSource } from 'typeorm';
 import { LateArrival, LateArrivalRequest, MAX_READINGS_PER_PULL, PullRequest, PullResult } from '../../legacy/legacy-telemetry.reader';
 import { TELEMETRY_READING_V1 } from '../../projection/contracts/contracts';
 import { withTenantId } from '../../scope/tenant-session';
-import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /**
  * A shift window's readings from 2.0's own telemetry store, for when there is no

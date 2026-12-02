@@ -19,9 +19,9 @@ import {
   Confidence, DEFAULT_CRITICAL_SIGMA, DEFAULT_MINIMUM_SAMPLES, DEFAULT_WARNING_SIGMA,
   SignalObservation, scoreTier1,
 } from './tier1';
-import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** How much of the recent past an influence model is scored over. A shift, give or take. */
 export const DEFAULT_INFLUENCE_WINDOW_HOURS = 12;

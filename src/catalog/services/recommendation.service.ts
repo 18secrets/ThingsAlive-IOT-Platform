@@ -10,9 +10,9 @@ import { ScenarioTier } from '../entities/scenario-definition.entity';
 import { ClientEquipmentClass } from '../../client-catalog/entities/client-equipment-class.entity';
 import { ClientScenario } from '../../client-catalog/entities/client-scenario.entity';
 import { CatalogService } from './catalog.service';
-import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 export type Bucket = 'availableNow' | 'availableLater' | 'notApplicable';
 

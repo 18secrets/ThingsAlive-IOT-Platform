@@ -8,9 +8,9 @@ import { withTenantSession } from '../scope/tenant-session';
 import { GeofenceZone } from './entities/geofence-zone.entity';
 import { zoneAppliesTo } from './geofence.service';
 import { insideZone, violates, ZoneKind, ZoneShape } from './geometry';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** A position older than this is shown, but as stale: where it was, not where it is. */
 export const LIVE_POSITION_SECONDS = 15 * 60;

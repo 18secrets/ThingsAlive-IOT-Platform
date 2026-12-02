@@ -1,10 +1,10 @@
 import { EntityManager, In } from 'typeorm';
 import { EquipmentClassSensorRequirement } from '../catalog/entities/equipment-class-sensor-requirement.entity';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { tenantStaleAfterSeconds } from '../parameters/services/parameter-resolution';
 import { bindingSegments } from '../signal-binding/services/signal-binding.service';
 import { classifyFreshness, resolveStaleAfterSeconds } from '../signal-binding/services/signal-freshness';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 export interface SignalObservation {
   signal: string;
@@ -15,7 +15,7 @@ export interface SignalObservation {
   staleAfterSeconds: number;
 }
 
-const reader = new TelemetryWindowReader();
+const reader = telemetry;
 
 /**
  * Can each of these signals be seen on this machine at `at` (task QREC1 §2)?

@@ -10,9 +10,9 @@ import { Calibration, RuntimeUnit, calibrateRuntimeUnit } from './runtime-unit';
 import {
   Datum, FleetComparison, Forecast, compareToFleet, forecastService, resolveInterval,
 } from './service-forecast';
-import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /** How far back the rate and the calibration look. Long enough for both to settle. */
 export const RATE_WINDOW_DAYS = 30;

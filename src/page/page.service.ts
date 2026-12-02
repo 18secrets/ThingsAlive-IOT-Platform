@@ -25,7 +25,6 @@ import { Plant } from '../equipment/entities/plant.entity';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { pickBucketSeconds } from '../kpi/services/bucketing';
 import { KpiEvaluatorService } from '../kpi/services/kpi-evaluator.service';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { EquipmentRef, KpiEnvelope } from '../kpi/types';
 import { withTenantSession } from '../scope/tenant-session';
 import { LegacyTelemetryReader } from '../legacy/legacy-telemetry.reader';
@@ -50,9 +49,9 @@ import {
   AlertRow, FailureModeRow, filled, KpiWidgetData, MachineRow, PageReadiness, PageWidget,
   ParameterRow, READINESS_SEVERITY, ReadinessRow, signalReadiness, SiteKpiData, unfilled,
 } from './page-widgets';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 const KPI_TYPES: ReadonlySet<WidgetType> = new Set(['kpi_number', 'kpi_gauge', 'kpi_chart']);
 const OPEN_ALERT_STATES = ['open', 'acknowledged'];
@@ -178,7 +177,7 @@ function markerReadiness(
 
 @Injectable()
 export class PageService {
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(
     private readonly ds: DataSource,

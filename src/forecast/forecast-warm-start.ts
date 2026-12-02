@@ -2,7 +2,6 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { KpiEvaluatorService } from '../kpi/services/kpi-evaluator.service';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { runTenantSpanning, withTenantId } from '../scope/tenant-session';
 import { tryTakePassLock } from '../shift/services/pass-lock';
 import { overlapping } from '../signal-binding/services/signal-binding.service';
@@ -13,6 +12,7 @@ import {
 import { ForecastModel, ForecastResidual, ForecastRun, ForecastRunOutcome, ForecastRunSkip } from './forecast.entities';
 import { forecastDeclarations, signalInputs } from './forecast-inputs';
 import { FORECAST_WORKER, ForecastRequest, ForecastResponse, runWorker, WorkerCommand } from './forecast-worker';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 /**
  * How far back the replay starts: the band's whole hot window (FORECAST_RETENTION_DAYS),
@@ -87,7 +87,7 @@ interface Replay {
 @Injectable()
 export class ForecastWarmStart {
   private readonly logger = new Logger(ForecastWarmStart.name);
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(
     private readonly ds: DataSource,

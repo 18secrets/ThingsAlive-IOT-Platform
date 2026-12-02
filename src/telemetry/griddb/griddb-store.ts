@@ -15,6 +15,7 @@ import { promises as dns } from 'dns';
 interface GsContainer {
   setAutoCommit(on: boolean): void;
   multiPut(rows: unknown[][]): Promise<unknown>;
+  query(tql: string): { fetch(): Promise<{ hasNext(): boolean; next(): unknown[] }> };
   commit(): Promise<void>;
   abort(): Promise<void>;
 }
@@ -87,7 +88,34 @@ export function containerName(r: Pick<MirrorReading, 'tenantId' | 'imei' | 'sign
   return ['tr', ...parts.map((p) => p.replace(/-/g, '__')), month].join('_');
 }
 
-export class GridDbTelemetryStore implements TelemetryWriteStore {
+/** One stored reading, as a series' container holds it. */
+export interface SeriesRow {
+  at: Date;
+  value: number;
+  unit: string | null;
+  receivedAt: Date;
+  source: string;
+}
+
+export interface SeriesKey {
+  tenantId: string;
+  imei: string;
+  signal: string;
+}
+
+/**
+ * What the GridDB read store needs from GridDB: one month of one series at a time. The
+ * caller names the month (from `telemetry_series_month`), so no container is guessed at
+ * or probed. The tests give the read store an in-memory one; production, this file.
+ */
+export interface SeriesBackend {
+  /** Rows with `from <= at <= to` in that month's container, oldest first. */
+  window(key: SeriesKey, month: Date, from: Date, to: Date): Promise<SeriesRow[]>;
+  /** The newest row with `notBefore <= at <= notAfter` in that month's container, or null. */
+  newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date): Promise<SeriesRow | null>;
+}
+
+export class GridDbTelemetryStore implements TelemetryWriteStore, SeriesBackend {
   private store: GsStore | null = null;
   private gs: GsModule | null = null;
 
@@ -138,6 +166,34 @@ export class GridDbTelemetryStore implements TelemetryWriteStore {
       written += await this.writeContainer(name, [...byContainer.get(name)!.values()]);
     }
     return written;
+  }
+
+  async window(key: SeriesKey, month: Date, from: Date, to: Date): Promise<SeriesRow[]> {
+    return this.select(key, month,
+      `select * where source_timestamp >= TO_TIMESTAMP_MS(${from.getTime()})`
+      + ` and source_timestamp <= TO_TIMESTAMP_MS(${to.getTime()}) order by source_timestamp asc`);
+  }
+
+  async newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date): Promise<SeriesRow | null> {
+    const [row] = await this.select(key, month,
+      `select * where source_timestamp >= TO_TIMESTAMP_MS(${notBefore.getTime()})`
+      + ` and source_timestamp <= TO_TIMESTAMP_MS(${notAfter.getTime()}) order by source_timestamp desc limit 1`);
+    return row ?? null;
+  }
+
+  private async select(key: SeriesKey, month: Date, tql: string): Promise<SeriesRow[]> {
+    const { store } = await this.open();
+    // Only numbers reach the TQL above, and the name is built by containerName, which
+    // refuses anything outside [A-Za-z0-9_-]: there is nothing a caller can inject.
+    const c = await store.getContainer(containerName({ ...key, sourceTimestamp: month }));
+    if (!c) return [];
+    const rs = await c.query(tql).fetch();
+    const rows: SeriesRow[] = [];
+    while (rs.hasNext()) {
+      const [at, value, unit, receivedAt, source] = rs.next() as [Date, number, string | null, Date, string];
+      rows.push({ at: new Date(at), value: Number(value), unit: unit ?? null, receivedAt: new Date(receivedAt), source });
+    }
+    return rows;
   }
 
   private async writeContainer(name: string, rows: MirrorReading[]): Promise<number> {

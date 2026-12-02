@@ -14,7 +14,6 @@ import { ClientEquipmentClassFailureMode } from '../client-catalog/entities/clie
 import { ClientEquipmentClass } from '../client-catalog/entities/client-equipment-class.entity';
 import { EquipmentClassSensorRequirement } from '../catalog/entities/equipment-class-sensor-requirement.entity';
 import { CLIENT_SOURCE_SYSTEM, EquipmentProfile } from '../equipment/equipment-profile.entity';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { tenantStaleAfterSeconds } from '../parameters/services/parameter-resolution';
 import { withTenantSession } from '../scope/tenant-session';
 import { bindingSegments, overlapping } from '../signal-binding/services/signal-binding.service';
@@ -25,6 +24,7 @@ import { WorkflowVersion } from './entities/workflow-version.entity';
 import {
   CompiledRule, CompiledWorkflow, compileWorkflow, WorkflowNode, WorkflowScope, WorkflowSpec, WorkflowSpecError,
 } from './workflow-spec';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,63}$/;
 
@@ -93,7 +93,7 @@ export interface Unresolved {
  */
 @Injectable()
 export class WorkflowService {
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(private readonly ds: DataSource) {}
 

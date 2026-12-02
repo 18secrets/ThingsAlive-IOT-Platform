@@ -2,9 +2,9 @@ import { BadRequestException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { Reading } from '../catalog/formula/baseline-operators';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { chainForEquipment, resolveParameters } from '../parameters/services/parameter-resolution';
 import { bindingSegments, overlapping } from '../signal-binding/services/signal-binding.service';
+import type { TelemetryStore } from '../telemetry/store/telemetry-store';
 
 /**
  * A pump's event history (Crompton U6, 11 Nov 2026): starts, trips with their reason, and
@@ -56,7 +56,7 @@ export function eventWindow(from: Date | undefined, to: Date | undefined, now: D
 }
 
 export async function readMachineEvents(
-  m: EntityManager, reader: TelemetryWindowReader, tenantId: string, profile: EquipmentProfile,
+  m: EntityManager, reader: TelemetryStore, tenantId: string, profile: EquipmentProfile,
   window: { from: Date; to: Date },
 ): Promise<MachineEvents> {
   const ref = { sourceSystem: profile.sourceSystem, externalId: profile.externalId };

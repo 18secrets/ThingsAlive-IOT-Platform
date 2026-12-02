@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { AlertTrigger, CompositeTerm, evaluateRule, isCompositeLeaf } from '../alert/services/alert-rules';
-import { TelemetryWindowReader } from '../kpi/services/telemetry-window-reader';
 import { withTenantId } from '../scope/tenant-session';
 import { EquipmentShift } from '../shift/entities/equipment-shift.entity';
 import { alertWindow, inPulledWindow } from '../shift/services/alert-window';
@@ -12,6 +11,7 @@ import { ReplayPlan, ReplayRule } from './emitter';
 import {
   FIRES_DETAIL_LIMIT, MIN_HISTORY_DAYS, MIN_HISTORY_READINGS, REPLAY_WINDOW_DAYS, replayMaxFires, ReplayOutcome,
 } from './proposal-kinds';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 const DAY_MS = 86_400_000;
 
@@ -85,7 +85,7 @@ function contextNeeded(trigger: AlertTrigger, params: unknown): string[] {
  */
 @Injectable()
 export class ReplayService {
-  private readonly reader = new TelemetryWindowReader();
+  private readonly reader = telemetry;
 
   constructor(private readonly ds: DataSource) {}
 

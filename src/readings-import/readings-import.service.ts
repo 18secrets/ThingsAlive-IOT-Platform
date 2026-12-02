@@ -9,9 +9,9 @@ import { MAX_BACKFILL_MONTHS } from '../telemetry/telemetry.service';
 import {
   FUTURE_SKEW_MS, MAX_LISTED_REFUSALS, parseInstant, parseValue, readRows, RefusalReason, RowRefusal, sameUnit,
 } from './readings-csv';
-import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
-const store = new PostgresTelemetryStore();
+const store = telemetry;
 
 /**
  * Uploaded history is `replayed`: a deliberate load of the past, not what a logger sent.
