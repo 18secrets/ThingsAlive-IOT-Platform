@@ -891,10 +891,16 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   `binding.gyp`), using the prebuilt binary it ships.
 - **What QGDB1 measured** (`docs/ai/evidence/griddb-benchmark.md`, ARM, GridDB
   emulated): storage 52 bytes per reading against 367 in today's table, about 7× smaller;
-  ingest and reads unproven, because emulated timings settle nothing. Speed and ingest stay
-  a bet until a run on x86_64. The storage win is compared with a narrow Postgres table
-  (one series id, no uuid, one index) before QGDB2 starts; if that closes most of the
-  gap, this decision is reopened on storage too.
+  ingest and reads unproven, because emulated timings settle nothing.
+- **Proceeding without the rest of the gate.** Tapas waived the x86_64 timing run and the
+  narrow-Postgres control on 2026-12-02 and asked for GridDB to receive the data going
+  forward. So speed and ingest remain a bet, not a measured result, and anyone reopening
+  this should start there. Dual-write is what keeps that bet safe: Postgres stays the
+  read source until GridDB has matched it for a shift.
+- **Where it runs:** a new `griddb` service in Railway Development from the official
+  image, with a volume and a start command that rewrites the node's own address on every
+  boot. The image writes its IP into its config only on first start, and Railway gives a
+  redeployed container a new one; QGDB1 hit exactly that failure locally.
 - **Cutover runs dual-write first.** Postgres stays the source of reads until the
   comparison holds for a full shift cycle; then reads flip behind a flag; then the
   partitions age out under D14. No migration deletes `telemetry_reading`.
