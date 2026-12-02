@@ -899,6 +899,21 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   about, made safe by the lock; the mirror's spec proves the lock by failing without it,
   and runs two overlapping batches together against a real GridDB (one row per
   timestamp, the first value kept).
+- **Amended 2026-12-02 by Tapas: GridDB holds what Postgres holds, revisions included.**
+  The bullet above missed one writer. Motor ingest writes a minute when its first batch
+  lands and rewrites it, `ON CONFLICT DO UPDATE`, when the next batch completes it (G06
+  allows a late revision). The mirror queued inserts only, so GridDB kept the partial
+  minute. The dedupe still lives in Postgres: a device's resend is dropped there by
+  `ON CONFLICT DO NOTHING` and never queued, so it is still counted and `received_at` is
+  still the first arrival. What changed is that GridDB no longer judges. An update
+  queues the row too, and the mirror writes the value Postgres holds **when the
+  container's lock has been taken**, with a plain `put`. The queue row only says which
+  reading changed. So an insert and its revision can be written in either order and
+  GridDB still ends with the revision. The advisory lock stays, for that read. Once
+  Postgres stops holding readings, the ingest write path must carry the same rule itself:
+  first copy for a resend, the latest value for a revision the writer meant.
+  `griddb_mirror_requeue(since)` re-offers readings for a back-fill (migration
+  `1766900000000`).
 - **Isolation moves into the read path.** GridDB has no RLS. The tenant is part of the
   container name and is resolved on the server (G01); no caller ever supplies a container
   name. A test reads another tenant's series and expects nothing back.
