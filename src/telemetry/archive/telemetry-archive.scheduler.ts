@@ -18,7 +18,7 @@ export class TelemetryArchiveScheduler implements OnModuleInit, OnModuleDestroy 
 
   onModuleInit(): void {
     if (`${process.env.TELEMETRY_ARCHIVE_ENABLED ?? ''}`.toLowerCase() !== 'true') {
-      this.logger.log('TELEMETRY_ARCHIVE_ENABLED is not true, so telemetry past 90 days is not archived by this process.');
+      this.logger.log('TELEMETRY_ARCHIVE_ENABLED is not true, so telemetry past its hot window is not archived by this process.');
       return;
     }
     const seconds = Math.max(60, Number(process.env.TELEMETRY_ARCHIVE_TICK_SECONDS ?? DEFAULT_TICK_SECONDS));

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { severityTone, statusTone } from '../components/common/statusTone';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -46,9 +46,14 @@ export const ThingDetailLivePage: React.FC = () => {
   const plants = useSlot<Plant[]>(() => apiListPlants(), []);
   const link = useSlot<FleetLinkRow | null>(
     () => apiGetDeviceHealthFleet({ days: 7 }).then((rows) => rows.find((r) => r.externalId === externalId) ?? null), key);
-  const oee = useSlot<EquipmentOee>(() => apiGetEquipmentOee(sourceSystem, externalId, 'week'), key);
+  // One period for both: the chip's availability and the OEE box's Availability are the
+  // same calculation, and asking for "the last 7 days" beside "this calendar week" showed
+  // the same machine two different numbers under the same word.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const last7Days = useMemo(() => ({ from: new Date(Date.now() - 7 * DAY), to: new Date() }), key);
+  const oee = useSlot<EquipmentOee>(() => apiGetEquipmentOee(sourceSystem, externalId, last7Days), key);
   const availability = useSlot<EquipmentAvailability>(
-    () => apiGetEquipmentAvailability(sourceSystem, externalId, new Date(Date.now() - 7 * DAY).toISOString(), new Date().toISOString()), key);
+    () => apiGetEquipmentAvailability(sourceSystem, externalId, last7Days.from.toISOString(), last7Days.to.toISOString()), key);
   const predictions = useSlot<Prediction[]>(() => apiGetLatestPredictions(sourceSystem, externalId), key);
   const alerts = useSlot<AlertEvent[]>(() => apiListAlerts({ state: ['open', 'acknowledged'], equipment: externalId }), key);
   const orders = useSlot<WorkOrder[]>(() => apiListWorkOrders({ status: ['created', 'in-progress'], equipment: externalId }), key);
@@ -155,7 +160,7 @@ export const ThingDetailLivePage: React.FC = () => {
             )}
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs space-y-2">
-            <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100"><Gauge className="w-4 h-4" />{t('thingLive.thisWeekOee')}</p>
+            <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100"><Gauge className="w-4 h-4" />{t('thingLive.last7DaysOee')}</p>
             {oee.state !== 'ok' ? (oee.state === 'loading' ? <Skeleton lines={2} /> : <Muted>{t('common.unavailable')}</Muted>) : (
               <div className="grid grid-cols-3 gap-2 text-xs">
                 {([[t('common.availability'), oee.data.availability], [t('common.performance'), oee.data.performance], [t('common.quality'), oee.data.quality]] as const).map(([label, f]) => (

@@ -19,7 +19,7 @@ import { createApp } from '../src/main';
 import { PageService } from '../src/page/page.service';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { tryTakePassLock } from '../src/shift/services/pass-lock';
-import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { createTestDataSource, ensureFixtureMonths, describeDb, undoMigrationNamed } from './db';
 
 const MIGRATION = 'Forecasting1761100000000';
 const HOUR = 3_600_000;
@@ -55,6 +55,7 @@ describeDb('forecasting: the pass, the band and the chart', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     process.env.AUTH_JWT_SECRET = 'test-secret-qml1';
     process.env.AUTH_JWT_ISSUER = 'things-alive-qml1-test';
     process.env.AUTH_TENANT_CLAIM = 'client_id';
@@ -418,6 +419,7 @@ describeDb('forecasting: the pass, the band and the chart', () => {
     expect((await owner.query(`SELECT count(*)::int AS n FROM equipment_class_sensor_requirement WHERE forecast_enabled`))[0].n).toBe(2);
     expect(await owner.query(`SELECT to_regclass('client_equipment_class_layout')::text AS t`)).toEqual([{ t: 'client_equipment_class_layout' }]);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     expect((await owner.query(`SELECT count(*)::int AS n FROM forecast_model WHERE status = 'active'`))[0].n).toBe(1);
     modelId = (await owner.getRepository(ForecastModel).findOneByOrFail({ status: 'active' })).id;
   });
