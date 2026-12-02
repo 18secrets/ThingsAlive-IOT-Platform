@@ -19,7 +19,7 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
-import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb, undoMigrationNamed } from './db';
 
 const HOUR = 3_600_000;
 const MIGRATION = 'SignalStates1758510000000';
@@ -119,6 +119,7 @@ describeDb('QCAT1: vocabulary, publish and evaluation', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     ds = await createAppDataSource();
     states = new SignalStateService(owner);
     authoring = new CatalogAuthoringService(
@@ -249,6 +250,7 @@ describeDb('QCAT1: vocabulary, publish and evaluation', () => {
     const [{ gone }] = await owner.query(`SELECT to_regclass('signal_state') IS NULL AS gone`);
     expect(gone).toBe(true);
     await owner.runMigrations({ transaction: 'all' });
+    await ensureFixtureMonths(owner);
     const [{ back }] = await owner.query(`SELECT to_regclass('signal_state') IS NOT NULL AS back`);
     expect(back).toBe(true);
   });
