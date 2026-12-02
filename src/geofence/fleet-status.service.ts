@@ -8,6 +8,9 @@ import { withTenantSession } from '../scope/tenant-session';
 import { GeofenceZone } from './entities/geofence-zone.entity';
 import { zoneAppliesTo } from './geofence.service';
 import { insideZone, violates, ZoneKind, ZoneShape } from './geometry';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** A position older than this is shown, but as stale: where it was, not where it is. */
 export const LIVE_POSITION_SECONDS = 15 * 60;
@@ -84,13 +87,8 @@ export class FleetStatusService {
           WHERE tenant_id = $1 AND state = 'assigned' AND equipment_external_id = ANY($2::text[])`,
         [scope.tenantId, machines.map((e) => e.externalId)],
       ) : [];
-      const latest: { imei: string; signal: string; value: number; at: Date }[] = claims.length ? await m.query(
-        `SELECT DISTINCT ON (imei, signal) imei, signal, value, source_timestamp AS at
-           FROM telemetry_reading
-          WHERE tenant_id = $1 AND imei = ANY($2::text[]) AND signal IN ('latitude', 'longitude')
-            AND source_timestamp > $3 AND source_timestamp <= $4
-          ORDER BY imei, signal, source_timestamp DESC`,
-        [scope.tenantId, claims.map((c) => c.imei), new Date(now.getTime() - POSITION_LOOKBACK_HOURS * 3_600_000), now],
+      const latest: { imei: string; signal: string; value: number; at: Date }[] = claims.length ? await store.latestPositions(
+        m, scope.tenantId, claims.map((c) => c.imei), new Date(now.getTime() - POSITION_LOOKBACK_HOURS * 3_600_000), now,
       ) : [];
 
       const zones = new Map<string, FleetZone>();

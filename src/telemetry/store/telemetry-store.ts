@@ -1,0 +1,114 @@
+import { EntityManager } from 'typeorm';
+import type { Reading } from '../../catalog/formula/baseline-operators';
+
+export type { Reading };
+
+export interface BucketAggregate {
+  bucket: Date;
+  avg: number;
+  min: number;
+  max: number;
+  sum: number;
+  count: number;
+  first: number;
+  last: number;
+}
+
+/**
+ * One device's tenure on one signal of one machine: the binding's IMEI, over the
+ * binding's validity window `[from, to)` (task QFIX-DEVICES). A reading counts for this
+ * machine only inside its segment — the device was somewhere else before and after.
+ */
+export interface TelemetrySegment {
+  signal: string;
+  imei: string;
+  from: Date;
+  /** Null: still bound. */
+  to: Date | null;
+}
+
+/**
+ * Whatever runs a statement: a tenant session's `EntityManager`, the `DataSource` a
+ * demo writer holds, or a caller's narrower handle. Only `query` is used, so all fit.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type Queryable = { query(sql: string, parameters: any[]): Promise<any> };
+
+/** A machine's bindings, as the bound reads take them. */
+export interface MachineRef {
+  sourceSystem: string;
+  externalId: string;
+}
+
+/**
+ * Every read and write of raw readings, behind one port (D65, task QGDB2).
+ *
+ * Nothing outside `src/telemetry` names the readings table; it asks this. Each method
+ * takes the caller's session (`m`), so a read still runs inside the tenant session or
+ * the tenant-spanning transaction it ran in before, and a server-resolved tenant — never
+ * a table, partition or container name.
+ *
+ * The methods are shaped by what their callers ask, not by a query language: the
+ * Postgres store carries today's SQL verbatim, so moving a caller here changes nothing.
+ * A GridDB store answers the same methods by reading the series' windows and joining or
+ * aggregating in Node, bounded by the same windows, because GridDB cannot join to
+ * `signal_binding_version` the way these statements do.
+ */
+export interface TelemetryStore {
+  // ------------------------------------------------- KPI windows (task QCE2)
+  read(m: Queryable, tenantId: string, imeis: string[], signals: string[], from: Date, to: Date): Promise<Map<string, Reading[]>>;
+  latestPerSignal(m: Queryable, tenantId: string, imeis: string[], signals: string[]): Promise<Map<string, Date>>;
+  readBucketed(
+    m: Queryable, tenantId: string, imeis: string[], signals: string[], bucketSeconds: number, from: Date, to: Date,
+  ): Promise<Map<string, BucketAggregate[]>>;
+  readSegments(m: Queryable, tenantId: string, segments: TelemetrySegment[], from: Date, to: Date): Promise<Map<string, Reading[]>>;
+  latestPerSignalInSegments(m: Queryable, tenantId: string, segments: TelemetrySegment[], at: Date): Promise<Map<string, Date>>;
+  readBucketedSegments(
+    m: Queryable, tenantId: string, segments: TelemetrySegment[], bucketSeconds: number, from: Date, to: Date,
+  ): Promise<Map<string, BucketAggregate[]>>;
+  readSegmentRows(
+    m: Queryable, tenantId: string, segments: TelemetrySegment[], from: Date, to: Date,
+  ): Promise<{ imei: string; signal: string; value: number; unit: string | null; at: Date }[]>;
+
+  // ------------------------------------------------- newest values
+  latestPerDeviceSignal<T>(m: Queryable, tenantId: string, imeis: string[], since: Date): Promise<T[]>;
+  latestPositions<T>(m: Queryable, tenantId: string, imeis: string[], since: Date, until: Date): Promise<T[]>;
+  latestValuePerSignal<T>(m: Queryable, tenantId: string, imeis: string[], signals: string[]): Promise<T[]>;
+  latestPerBoundRole<T>(
+    m: Queryable, tenantId: string, machines: MachineRef[], at: Date, roles: string[],
+  ): Promise<T[]>;
+  latestBoundSignalPerMachine<T>(m: Queryable, tenantId: string, signal: string): Promise<T[]>;
+  firstReadingAt(m: EntityManager, tenantId: string, imeis: string[]): Promise<Date | null>;
+
+  // ------------------------------------------------- windows and aggregates
+  baselineAggregates<T>(
+    m: Queryable, tenantId: string, imeis: string[], from: Date, to: Date, machine: MachineRef,
+    periods: { start: Date; end: Date }[] | null,
+  ): Promise<T[]>;
+  influenceWindow<T>(
+    m: Queryable, tenantId: string, imeis: string[], signals: string[], from: Date, to: Date, cap: number,
+  ): Promise<T[]>;
+  bucketsBackFrom<T>(
+    m: Queryable, tenantId: string, imeis: string[], signal: string, from: Date, to: Date, bucketSeconds: number,
+  ): Promise<T[]>;
+  boundWindow<T>(m: Queryable, tenantId: string, machine: MachineRef, from: Date, to: Date, cap: number): Promise<T[]>;
+  boundSince<T>(m: Queryable, tenantId: string, machine: MachineRef, since: Date, cap: number): Promise<T[]>;
+  boundLateArrivals<T>(m: Queryable, tenantId: string, machine: MachineRef, since: Date, upTo: Date): Promise<T[]>;
+  deviceWindow<T>(m: Queryable, tenantId: string, imei: string, since: Date, until: Date): Promise<T[]>;
+  startsInHourBefore<T>(m: Queryable, tenantId: string, imei: string, minutes: Date[]): Promise<T[]>;
+  anySimulated(m: Queryable, tenantIds: string[], from: Date, to: Date): Promise<boolean>;
+  countStored(m: Queryable, tenantId: string, imeis: string[], signals: string[], at: string[]): Promise<number>;
+  twinEngineLoadTargets<T>(m: Queryable, tenantId: string, now: Date): Promise<T[]>;
+
+  // ------------------------------------------------- writes
+  insertImported(
+    m: Queryable, tenantId: string, receivedAt: Date, source: string,
+    rows: { imeis: string[]; signals: string[]; values: number[]; units: (string | null)[]; at: string[] },
+  ): Promise<number>;
+  upsertMinutes(m: Queryable, tuples: string[], values: unknown[]): Promise<void>;
+  addToMinutes(m: Queryable, tuples: string[], values: unknown[]): Promise<void>;
+  insertTwinReading(
+    m: Queryable, tenantId: string, imei: string, signal: string, value: number, unit: string | null, at: Date,
+  ): Promise<void>;
+  insertTwinLoad(m: Queryable, tenantId: string, imei: string, signal: string, value: number, at: Date): Promise<void>;
+}

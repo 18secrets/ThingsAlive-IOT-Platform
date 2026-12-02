@@ -19,6 +19,9 @@ import {
   Confidence, DEFAULT_CRITICAL_SIGMA, DEFAULT_MINIMUM_SAMPLES, DEFAULT_WARNING_SIGMA,
   SignalObservation, scoreTier1,
 } from './tier1';
+import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** How much of the recent past an influence model is scored over. A shift, give or take. */
 export const DEFAULT_INFLUENCE_WINDOW_HOURS = 12;
@@ -167,16 +170,8 @@ export class PredictionService {
     const signals = scenario.requiredSignals;
     if (signals.length === 0) return null;
 
-    // One row per signal, the most recent by the logger's clock. DISTINCT ON is the
-    // reason this is raw SQL: the alternative is a query per signal, which is fine on
-    // a fixture and is a hundred round trips on a real asset.
-    const latest: LatestRow[] = await m.query(
-      `SELECT DISTINCT ON ("signal") "signal", "value", "source_timestamp", "source"
-         FROM "telemetry_reading"
-        WHERE "tenant_id" = $1 AND "imei" = ANY($2::text[]) AND "signal" = ANY($3::text[])
-        ORDER BY "signal", "source_timestamp" DESC`,
-      [scope.tenantId, imeis, signals],
-    );
+    // One row per signal, the most recent by the logger's clock, in one round trip.
+    const latest: LatestRow[] = await store.latestValuePerSignal(m, scope.tenantId, imeis, signals);
 
     // No reading for any required signal means there is no moment this prediction
     // would be about. A prediction needs an `occurred_at`, and inventing one from the
@@ -279,15 +274,7 @@ export class PredictionService {
     const wanted = [model.target, ...model.terms.map((t) => t.signal)];
 
     const rows: { signal: string; value: string; source_timestamp: Date; source: string }[] =
-      await m.query(
-        `SELECT "signal", "value", "source_timestamp", "source"
-           FROM "telemetry_reading"
-          WHERE "tenant_id" = $1 AND "imei" = ANY($2::text[]) AND "signal" = ANY($3::text[])
-            AND "source_timestamp" > $4 AND "source_timestamp" <= $5
-          ORDER BY "source_timestamp" ASC
-          LIMIT ${INFLUENCE_SAMPLE_CAP}`,
-        [scope.tenantId, imeis, wanted, from, now],
-      );
+      await store.influenceWindow(m, scope.tenantId, imeis, wanted, from, now, INFLUENCE_SAMPLE_CAP);
     if (rows.length === 0) return null;
 
     const samples: Sample[] = rows.map((r) => ({
@@ -558,16 +545,8 @@ export class PredictionService {
       // first bucket starts before the window, and the scored reading would share its
       // last bucket with whatever came just before a boundary. Each bucket is dated by
       // its newest reading, so the last point is the reading the verdict is about.
-      const rows: { at: Date; avg: number; min: number; max: number; count: number }[] = imeis.length === 0 ? [] : await m.query(
-        `SELECT max("source_timestamp") AS "at",
-                avg("value")::float8 AS "avg", min("value")::float8 AS "min",
-                max("value")::float8 AS "max", count(*)::int AS "count"
-           FROM "telemetry_reading"
-          WHERE "tenant_id" = $1 AND "imei" = ANY($2::text[]) AND "signal" = $3
-            AND "source_timestamp" > $4 AND "source_timestamp" <= $5
-          GROUP BY floor(extract(epoch FROM ($5::timestamptz - "source_timestamp")) / $6)
-          ORDER BY 1`,
-        [scope.tenantId, imeis, signal, from, to, bucketSeconds],
+      const rows: { at: Date; avg: number; min: number; max: number; count: number }[] = imeis.length === 0 ? [] : await store.bucketsBackFrom(
+        m, scope.tenantId, imeis, signal, from, to, bucketSeconds,
       );
 
       return {

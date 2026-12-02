@@ -50,6 +50,9 @@ import {
   AlertRow, FailureModeRow, filled, KpiWidgetData, MachineRow, PageReadiness, PageWidget,
   ParameterRow, READINESS_SEVERITY, ReadinessRow, signalReadiness, SiteKpiData, unfilled,
 } from './page-widgets';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 const KPI_TYPES: ReadonlySet<WidgetType> = new Set(['kpi_number', 'kpi_gauge', 'kpi_chart']);
 const OPEN_ALERT_STATES = ['open', 'acknowledged'];
@@ -835,21 +838,7 @@ export class PageService {
     ];
     const carryWindowStart = new Date(at.getTime() - MAX_CARRY_SECONDS * 1000);
     const rows: { source_system: string; external_id: string; role: string; value: number; source_timestamp: Date }[] =
-      await withTenantSession(this.ds, scope, (m) => m.query(
-        `SELECT DISTINCT ON (b.source_system, b.external_id, b.measurement_role)
-                b.source_system, b.external_id, b.measurement_role AS role, r.value, r.source_timestamp
-           FROM signal_binding_version b
-           JOIN unnest($2::text[], $3::text[]) AS e(source_system, external_id)
-             ON b.source_system = e.source_system AND b.external_id = e.external_id
-           JOIN telemetry_reading r
-             ON r.tenant_id = b.tenant_id AND r.imei = b.imei AND r.signal = b.signal_key
-            AND r.source_timestamp >= b.valid_from AND (b.valid_to IS NULL OR r.source_timestamp < b.valid_to)
-            AND r.source_timestamp <= $4
-          WHERE b.tenant_id = $1 AND b.measurement_role = ANY($5::text[]) AND b.is_primary AND b.status = 'active'
-            AND b.imei IS NOT NULL AND b.component_id = ''
-          ORDER BY b.source_system, b.external_id, b.measurement_role, r.source_timestamp DESC`,
-        [scope.tenantId, refs.map((r) => r.sourceSystem), refs.map((r) => r.externalId), at, twinTelemetryRoles],
-      ));
+      await withTenantSession(this.ds, scope, (m) => store.latestPerBoundRole(m, scope.tenantId, refs, at, twinTelemetryRoles));
 
     const dutySnapshots = new Map<string, Map<string, number>>();
     for (const r of rows) {

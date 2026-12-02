@@ -5,7 +5,7 @@ import { KpiEvaluatorService } from './services/kpi-evaluator.service';
 
 /**
  * The runtime evaluator (task QCE2). `EquipmentProfile`, `ClientEquipmentClass`,
- * `ClientFormula`, `DeviceProjection`, `WorkOrder` and `TelemetryReading` are
+ * `ClientFormula`, `DeviceProjection`, `WorkOrder` and the telemetry store are
  * read directly off the shared `DataSource` inside `KpiEvaluatorService` rather
  * than through `TypeOrmModule.forFeature` here — the same pattern
  * `SignalBindingModule` already uses, for the same reason: they are not this

@@ -3,7 +3,7 @@
  * over caller-supplied readings, proving the three rules this task owns — current-
  * period exclusion, the 14-day minimum, and dirty-window exclusion — independent of
  * QCE2, which does not exist yet and is where a real engine would assemble
- * `readings`/exclusion ranges from `telemetry_reading`, `alert_event` and
+ * `readings`/exclusion ranges from the telemetry store, `alert_event` and
  * `work_order`. Nothing here reads a database.
  *
  * Same threshold and same three-state reasoning as D20's residual bands

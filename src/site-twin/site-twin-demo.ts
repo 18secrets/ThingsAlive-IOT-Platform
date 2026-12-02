@@ -1,6 +1,9 @@
 import { DataSource } from 'typeorm';
 import { RequestScope } from '../auth/types/request-scope';
 import { LayoutInput, SiteTwinService } from './site-twin.service';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /**
  * The demo sites' digital twins, for the demo streams: `seed-demo --top-up --follow`
@@ -150,11 +153,7 @@ export async function onboardTwinDemoMachines(ds: DataSource, tenantId: string, 
                AND b.status = 'active' AND b.is_primary)`,
         [tenantId, m.source_system, m.external_id, r.measurement_role, imei, r.canonical_unit, now, DEMO_USER],
       );
-      await ds.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-         VALUES ($1, $2, $3, $4, $5, $6, $6, 'live') ON CONFLICT DO NOTHING`,
-        [tenantId, imei, r.measurement_role, workingValue(r.measurement_role, minute, i), r.canonical_unit, now],
-      );
+      await store.insertTwinReading(ds, tenantId, imei, r.measurement_role, workingValue(r.measurement_role, minute, i), r.canonical_unit, now);
     }
   }
 }
@@ -171,31 +170,14 @@ async function writeEngineLoad(ds: DataSource, tenantId: string, now: Date): Pro
   // Engine load through each machine's own bound device, only for machines that
   // reported their engine running in the last two minutes — a machine that has gone
   // quiet stays quiet rather than coming back to life on load alone.
-  const bound: { imei: string; signal_key: string; external_id: string }[] = await ds.query(
-    `SELECT b.imei, b.signal_key, b.external_id
-       FROM signal_binding_version b
-       JOIN equipment_profile e ON e.tenant_id = b.tenant_id AND e.source_system = b.source_system AND e.external_id = b.external_id
-      WHERE b.tenant_id = $1 AND b.measurement_role = 'engine_load' AND b.is_primary AND b.status = 'active'
-        AND b.imei IS NOT NULL AND e.plant_id IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM signal_binding_version rs
-            JOIN telemetry_reading r ON r.tenant_id = rs.tenant_id AND r.imei = rs.imei AND r.signal = rs.signal_key
-           WHERE rs.tenant_id = b.tenant_id AND rs.source_system = b.source_system AND rs.external_id = b.external_id
-             AND rs.measurement_role = 'engine_running_status' AND rs.is_primary AND rs.status = 'active'
-             AND r.value <> 0 AND r.source_timestamp > $2::timestamptz - interval '2 minutes' AND r.source_timestamp <= $2)`,
-    [tenantId, now],
-  );
+  const bound: { imei: string; signal_key: string; external_id: string }[] = await store.twinEngineLoadTargets(ds, tenantId, now);
   const minute = Math.floor(now.getTime() / 60_000);
   for (const [i, b] of bound.entries()) {
     // Ten-minute cycle, seven working and three idling, staggered so the site never
     // stops all at once. 20% is duty-cycle's working threshold.
     const working = (minute + i * 3) % 10 < 7;
     const load = working ? 55 + ((minute * 7 + i * 13) % 20) : 8 + ((minute + i) % 6);
-    await ds.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       VALUES ($1, $2, $3, $4, '%', $5, $5, 'live') ON CONFLICT DO NOTHING`,
-      [tenantId, b.imei, b.signal_key, load, now],
-    );
+    await store.insertTwinLoad(ds, tenantId, b.imei, b.signal_key, load, now);
   }
 
 }

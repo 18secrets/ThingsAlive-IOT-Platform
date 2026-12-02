@@ -12,6 +12,9 @@ import {
   sumExclusions,
 } from './backtest-scoring';
 import { EvalDataset, EvalKind, EvalResult, EvalRun, EvalStatus } from './evaluation.entities';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** Beside the shift (…001) and forecast (…002) pass locks: one per kind, so two runs of
  * one kind never interleave their writes and two kinds never wait on each other (§6). */
@@ -301,11 +304,7 @@ export class EvaluationService {
   private async anySimulated(series: SeriesKey[], from: Date, to: Date): Promise<boolean> {
     const tenants = [...new Set(series.map((s) => s.tenantId))];
     if (!tenants.length) return false;
-    const rows = await withEvalSession(this.ds, { spanning: 'ttm backtest: is the dataset seeded' }, (m) => m.query(`
-      SELECT 1 FROM "telemetry_reading"
-       WHERE "tenant_id" = ANY($1) AND "source" = 'simulated' AND "source_timestamp" >= $2 AND "source_timestamp" < $3
-       LIMIT 1`, [tenants, from, to]));
-    return rows.length > 0;
+    return withEvalSession(this.ds, { spanning: 'ttm backtest: is the dataset seeded' }, (m) => store.anySimulated(m, tenants, from, to));
   }
 
   private async actuals(m: EntityManager, k: SeriesKey): Promise<Map<number, number>> {

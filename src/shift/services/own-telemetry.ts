@@ -2,9 +2,12 @@ import { DataSource } from 'typeorm';
 import { LateArrival, LateArrivalRequest, MAX_READINGS_PER_PULL, PullRequest, PullResult } from '../../legacy/legacy-telemetry.reader';
 import { TELEMETRY_READING_V1 } from '../../projection/contracts/contracts';
 import { withTenantId } from '../../scope/tenant-session';
+import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /**
- * A shift window's readings from 2.0's own `telemetry_reading`, for when there is no
+ * A shift window's readings from 2.0's own telemetry store, for when there is no
  * connection to the existing platform — the shape `LegacyTelemetryReader.pull` returns,
  * so the runner scores either the same way.
  *
@@ -21,21 +24,8 @@ import { withTenantId } from '../../scope/tenant-session';
  */
 export async function pullOwnTelemetry(ds: DataSource, request: PullRequest): Promise<PullResult> {
   const rows: { imei: string; signal: string; value: number; unit: string | null; source_timestamp: Date; source: string }[] =
-    await withTenantId(ds, request.tenantId, (m) => m.query(
-      `SELECT r."imei", r."signal", r."value", r."unit", r."source_timestamp", r."source"
-         FROM "telemetry_reading" r
-        WHERE r."tenant_id" = $1
-          AND r."source_timestamp" > $4 AND r."source_timestamp" <= $5
-          AND EXISTS (
-            SELECT 1 FROM "signal_binding_version" b
-             WHERE b."tenant_id" = r."tenant_id" AND b."source_system" = $2 AND b."external_id" = $3
-               AND b."imei" = r."imei"
-               AND b."is_primary" AND b."status" = 'active'
-               AND r."source_timestamp" >= b."valid_from"
-               AND (b."valid_to" IS NULL OR r."source_timestamp" < b."valid_to"))
-        ORDER BY r."source_timestamp"
-        LIMIT ${MAX_READINGS_PER_PULL}`,
-      [request.tenantId, request.sourceSystem, request.externalId, request.from, request.to],
+    await withTenantId(ds, request.tenantId, (m) => store.boundWindow(
+      m, request.tenantId, request, request.from, request.to, MAX_READINGS_PER_PULL,
     ));
   if (!rows.length) return { envelope: null, reason: 'no-readings' };
   return {
@@ -91,19 +81,8 @@ export async function ownExpectedSignals(ds: DataSource, request: PullRequest): 
  */
 export async function ownLateArrivals(ds: DataSource, request: LateArrivalRequest): Promise<LateArrival | null> {
   const [row]: { earliest: Date | null; seen_through: Date | null; count: number }[] = await withTenantId(
-    ds, request.tenantId, (m) => m.query(
-      `SELECT min(r."source_timestamp") AS earliest, max(r."received_at") AS seen_through, count(*)::int AS count
-         FROM "telemetry_reading" r
-        WHERE r."tenant_id" = $1
-          AND r."received_at" > $4 AND r."received_at" <= $5
-          AND EXISTS (
-            SELECT 1 FROM "signal_binding_version" b
-             WHERE b."tenant_id" = r."tenant_id" AND b."source_system" = $2 AND b."external_id" = $3
-               AND b."imei" = r."imei"
-               AND b."is_primary" AND b."status" = 'active'
-               AND r."source_timestamp" >= b."valid_from"
-               AND (b."valid_to" IS NULL OR r."source_timestamp" < b."valid_to"))`,
-      [request.tenantId, request.sourceSystem, request.externalId, request.since ?? new Date(0), request.upTo],
+    ds, request.tenantId, (m) => store.boundLateArrivals(
+      m, request.tenantId, request, request.since ?? new Date(0), request.upTo,
     ));
   if (!row?.count || !row.earliest || !row.seen_through) return null;
   return { earliestReading: new Date(row.earliest), seenThrough: new Date(row.seen_through), count: Number(row.count) };

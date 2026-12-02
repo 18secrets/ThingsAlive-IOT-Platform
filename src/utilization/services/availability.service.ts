@@ -20,7 +20,7 @@ export interface EquipmentAvailability extends Availability {
 /**
  * Reads what availability needs and hands it to the pure computation (task QAVAIL1).
  *
- * It reads the local `telemetry_reading` copy, not the legacy backend: an endpoint
+ * It reads 2.0's own telemetry store, not the legacy backend: an endpoint
  * that pulled upstream on every request would put the customer's screen on the far
  * side of somebody else's database. Shifts are read live from `equipment_shift`
  * rather than from the `utilization_shift` rows the runner wrote, because those rows

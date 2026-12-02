@@ -8,6 +8,9 @@ import { RUNNING_SIGNAL } from '../shift/services/running-status';
 import { AlertService } from '../alert/services/alert.service';
 import { LOGGER_OFFLINE_SECONDS } from '../page/live-machine';
 import { recordMotorFaults } from './motor-fault-codes';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** Its own lock, not the shift runner's: the two may run side by side. */
 export const MOTOR_TELEMETRY_LOCK_KEY = 7_315_009;
@@ -26,7 +29,7 @@ export const LIVE_ALERT_LOOKBACK_MS = 60 * 60_000;
 const SPEC_RUNNING = `"current_a" > 0.04 AND "voltage_v" > 30`;
 
 /**
- * What one minute of a logger becomes in `telemetry_reading`. Formulas, alerts and KPIs
+ * What one minute of a logger becomes in the telemetry store. Formulas, alerts and KPIs
  * read these, not the per-second rows: a reading a second is ~430,000 telemetry rows a
  * day per motor at full resolution, and storage is the platform's scaling axis (D13).
  * Voltage and current keep their extremes as well as their mean, since a one-second
@@ -250,11 +253,8 @@ export class MotorIngestService {
               WHERE p."tenant_id" = $1 AND p."external_id" = $2 LIMIT 1`, [machine.tenantId, machine.externalId]);
           if (!profile) return null;
           const since = new Date(now.getTime() - LIVE_ALERT_LOOKBACK_MS);
-          const readings: { imei: string; signal: string; value: number; unit: string | null; sourceTimestamp: string }[] = (await m.query(
-            `SELECT "imei", "signal", "value"::float8 AS "value", "unit", "source_timestamp" AS "at"
-               FROM "telemetry_reading"
-              WHERE "tenant_id" = $1 AND "imei" = $2 AND "source_timestamp" > $3 AND "source_timestamp" <= $4
-              ORDER BY "source_timestamp"`, [machine.tenantId, machine.deviceId, since, now],
+          const readings: { imei: string; signal: string; value: number; unit: string | null; sourceTimestamp: string }[] = (await store.deviceWindow<{ imei: string; signal: string; value: number; unit: string | null; at: Date }>(
+            m, machine.tenantId, machine.deviceId, since, now,
           )).map((r: { imei: string; signal: string; value: number; unit: string | null; at: Date }) => ({
             imei: r.imei, signal: r.signal, value: Number(r.value), unit: r.unit, sourceTimestamp: new Date(r.at).toISOString(),
           }));
@@ -441,16 +441,8 @@ export class MotorIngestService {
    */
   private async writeStartsLastHour(m: EntityManager, deviceId: string, minutes: number[], now: Date, owner: Owner): Promise<void> {
     if (!minutes.length) return;
-    const rows: { minute: Date; starts: string }[] = await m.query(
-      `SELECT j."source_timestamp" AS "minute", coalesce(sum(t."value"), 0) AS "starts"
-         FROM "telemetry_reading" j
-         JOIN "telemetry_reading" t
-           ON t."tenant_id" = j."tenant_id" AND t."imei" = j."imei" AND t."signal" = 'motor_starts'
-          AND t."source_timestamp" > j."source_timestamp" - interval '60 minutes' AND t."source_timestamp" <= j."source_timestamp"
-        WHERE j."tenant_id" = $1 AND j."imei" = $2 AND j."signal" = 'motor_starts'
-          AND j."source_timestamp" = ANY($3::timestamptz[])
-        GROUP BY j."source_timestamp"`,
-      [owner.tenant_id, deviceId, minutes.map((t) => new Date(t))],
+    const rows: { minute: Date; starts: string }[] = await store.startsInHourBefore(
+      m, owner.tenant_id, deviceId, minutes.map((t) => new Date(t)),
     );
     const values: unknown[] = [];
     const tuples: string[] = [];
@@ -590,13 +582,7 @@ export class MotorIngestService {
         if (tuples.length) {
           await m.query(`SELECT ensure_telemetry_partition($1::date)`, [minute.toISOString().slice(0, 7) + '-01']);
           // Two uploads in one minute: the minute's growth is their sum, not the last one's.
-          await m.query(
-            `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-             VALUES ${tuples.join(', ')}
-             ON CONFLICT ("imei", "signal", "source_timestamp") DO UPDATE
-               SET "value" = "telemetry_reading"."value" + EXCLUDED."value", "received_at" = EXCLUDED."received_at"`,
-            values,
-          );
+          await store.addToMinutes(m, tuples, values);
         }
       }
       // Unassigned loggers' uploads are marked too: their counters describe a period no
@@ -607,12 +593,6 @@ export class MotorIngestService {
   }
 }
 
-async function upsertTelemetry(m: EntityManager, tuples: string[], values: unknown[]): Promise<void> {
-  await m.query(
-    `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-     VALUES ${tuples.join(', ')}
-     ON CONFLICT ("imei", "signal", "source_timestamp") DO UPDATE
-       SET "value" = EXCLUDED."value", "received_at" = EXCLUDED."received_at"`,
-    values,
-  );
+function upsertTelemetry(m: EntityManager, tuples: string[], values: unknown[]): Promise<void> {
+  return store.upsertMinutes(m, tuples, values);
 }

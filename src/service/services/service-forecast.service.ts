@@ -5,12 +5,14 @@ import { EquipmentClassProfile } from '../../catalog/entities/equipment-class-pr
 import { SIGNALS } from '../../common/signals';
 import { EquipmentProfile } from '../../equipment/equipment-profile.entity';
 import { withTenantSession } from '../../scope/tenant-session';
-import { TelemetryReading } from '../../telemetry/telemetry-reading.entity';
 import { EquipmentServiceRecord, ServiceKind } from '../entities/equipment-service-record.entity';
 import { Calibration, RuntimeUnit, calibrateRuntimeUnit } from './runtime-unit';
 import {
   Datum, FleetComparison, Forecast, compareToFleet, forecastService, resolveInterval,
 } from './service-forecast';
+import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /** How far back the rate and the calibration look. Long enough for both to settle. */
 export const RATE_WINDOW_DAYS = 30;
@@ -317,25 +319,9 @@ async function latestMeterReadings(
   m: { query: (sql: string, p: unknown[]) => Promise<Record<string, unknown>[]> },
   tenantId: string,
 ): Promise<Map<string, { value: number; at: Date }>> {
-  const rows = await m.query(
-    // Machine to device to reading, through the bindings (task QFIX-DEVICES-2): an
-    // hour-meter reading belongs to the machine its device was bound to when it was
-    // taken, so a logger moved between machines does not carry one machine's hours
-    // onto the other. `sensor_map_projection.external_id` is the upstream
-    // *measurement* id, never the machine's, and `device_projection` is where 1.0
-    // thinks a device is.
-    `SELECT DISTINCT ON (b."external_id")
-            b."external_id" AS external_id, r."value", r."source_timestamp"
-       FROM "telemetry_reading" r
-       JOIN "signal_binding_version" b
-         ON b."imei" = r."imei" AND b."tenant_id" = r."tenant_id"
-        AND b."is_primary" AND b."status" = 'active'
-        AND r."source_timestamp" >= b."valid_from"
-        AND (b."valid_to" IS NULL OR r."source_timestamp" < b."valid_to")
-      WHERE r."tenant_id" = $1 AND r."signal" = $2
-      ORDER BY b."external_id", r."source_timestamp" DESC`,
-    [tenantId, SIGNALS.engineRuntime],
-  );
+  // Through the bindings (task QFIX-DEVICES-2): an hour-meter reading belongs to the
+  // machine its device was bound to when it was taken.
+  const rows = await store.latestBoundSignalPerMachine<Record<string, unknown>>(m, tenantId, SIGNALS.engineRuntime);
   return new Map(rows.map((r) => [
     String(r.external_id),
     { value: Number(r.value), at: new Date(r.source_timestamp as string) },

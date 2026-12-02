@@ -5,12 +5,14 @@ import { EquipmentProfile } from '../../equipment/equipment-profile.entity';
 import { DeviceInventory } from '../../inventory/entities/device-inventory.entity';
 import { boundImeis } from '../../signal-binding/services/signal-binding.service';
 import { SensorMapProjection } from '../../projection/entities/sensor-map-projection.entity';
-import { TelemetryReading } from '../../telemetry/telemetry-reading.entity';
 import { withTenantSession } from '../../scope/tenant-session';
 import { ScenarioTier } from '../entities/scenario-definition.entity';
 import { ClientEquipmentClass } from '../../client-catalog/entities/client-equipment-class.entity';
 import { ClientScenario } from '../../client-catalog/entities/client-scenario.entity';
 import { CatalogService } from './catalog.service';
+import { PostgresTelemetryStore } from '../../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 export type Bucket = 'availableNow' | 'availableLater' | 'notApplicable';
 
@@ -222,12 +224,7 @@ export class RecommendationService {
 
       let firstReadingAt: Date | null = null;
       if (imeis.length) {
-        const [row] = await m.getRepository(TelemetryReading).find({
-          where: imeis.map((imei) => ({ imei, tenantId: scope.tenantId })),
-          order: { sourceTimestamp: 'ASC' },
-          take: 1,
-        });
-        firstReadingAt = row?.sourceTimestamp ?? null;
+        firstReadingAt = await store.firstReadingAt(m, scope.tenantId, imeis);
       }
 
       const historyDays = firstReadingAt

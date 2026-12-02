@@ -1,6 +1,9 @@
 import { EntityManager } from 'typeorm';
 import { LegacyTelemetryReader } from '../legacy/legacy-telemetry.reader';
 import { mappedImeisFor } from '../onboarding/mapped-devices';
+import { PostgresTelemetryStore } from '../telemetry/store/postgres-telemetry-store';
+
+const store = new PostgresTelemetryStore();
 
 /**
  * One machine as it is now (the Live view, 13 Nov 2026): each signal's newest value, how
@@ -84,12 +87,8 @@ export async function readMachineLive(
     return { ...base, connection: 'no-device', lastReadingAt: null, lastUploadAt: null, running: null, location: null, signals: [] };
   }
 
-  const local: Reading[] = (await m.query(
-    `SELECT DISTINCT ON (imei, signal) imei, signal, unit, value, source_timestamp AS at
-       FROM "telemetry_reading"
-      WHERE tenant_id = $1 AND imei = ANY($2::text[]) AND source_timestamp > $3
-      ORDER BY imei, signal, source_timestamp DESC`,
-    [tenantId, imeis, since],
+  const local: Reading[] = (await store.latestPerDeviceSignal<{ imei: string; signal: string; unit: string | null; value: string; at: Date }>(
+    m, tenantId, imeis, since,
   )).map((r: { imei: string; signal: string; unit: string | null; value: string; at: Date }) => ({
     imei: r.imei, signal: r.signal, unit: r.unit, value: Number(r.value), at: new Date(r.at), source: '2.0' as const,
   }));

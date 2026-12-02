@@ -76,7 +76,7 @@ type EvalResult =
   | { ok: false; readiness: Readiness; reason?: Reason };
 
 /**
- * Executes a `compiled_plan` over `telemetry_reading` and returns an envelope,
+ * Executes a `compiled_plan` over the telemetry store and returns an envelope,
  * always (task QCE2). Never `eval`, never `new Function` — the plan is data,
  * walked node by node, same discipline as the compiler that produced it.
  */
