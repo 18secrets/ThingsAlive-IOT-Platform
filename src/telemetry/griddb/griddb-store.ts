@@ -2,7 +2,8 @@ import { promises as dns } from 'dns';
 
 /**
  * The write side of D65's GridDB store: one TimeSeries container per series per month,
- * first copy of a reading wins.
+ * holding what Postgres holds. Postgres decides which copy of a reading stands and when a
+ * reading is revised; this store writes the value it is given over whatever is there.
  *
  * `griddb-node-api` is a native addon for x86_64 Linux only and is not in package.json:
  * the scheduler image installs it (see the Dockerfile), and nothing else may need it. So
@@ -14,7 +15,6 @@ import { promises as dns } from 'dns';
 interface GsContainer {
   setAutoCommit(on: boolean): void;
   multiPut(rows: unknown[][]): Promise<unknown>;
-  query(tql: string): { fetch(forUpdate?: boolean): Promise<{ hasNext(): boolean; next(): unknown[] }> };
   commit(): Promise<void>;
   abort(): Promise<void>;
 }
@@ -45,11 +45,11 @@ export interface TelemetryWriteStore {
   /** Throws if GridDB cannot be reached. Cheap: no container is created. */
   ping(): Promise<void>;
   /**
-   * Writes the readings, keeping any copy already stored. Returns how many were new.
-   * `lock` is called with each container's name, in sorted order, before that container
-   * is read; the caller makes it a mutex that outlives the write (see `GriddbMirrorService`).
+   * Writes each reading over whatever its container holds at that timestamp, and returns
+   * how many it wrote. Within one call, the last reading for a timestamp is the one kept.
+   * The caller serialises writers per container (see `GriddbMirrorService`).
    */
-  writeFirstWins(readings: MirrorReading[], lock?: (container: string) => Promise<void>): Promise<number>;
+  write(readings: MirrorReading[]): Promise<number>;
 }
 
 export interface GridDbConfig {
@@ -125,20 +125,17 @@ export class GridDbTelemetryStore implements TelemetryWriteStore {
     await store.getContainer('tr_mirror_probe');
   }
 
-  async writeFirstWins(readings: MirrorReading[], lock?: (container: string) => Promise<void>): Promise<number> {
-    const byContainer = new Map<string, MirrorReading[]>();
+  async write(readings: MirrorReading[]): Promise<number> {
+    const byContainer = new Map<string, Map<number, MirrorReading>>();
     for (const r of readings) {
       const name = containerName(r);
-      const list = byContainer.get(name) ?? [];
-      list.push(r);
-      byContainer.set(name, list);
+      const rows = byContainer.get(name) ?? new Map<number, MirrorReading>();
+      rows.set(r.sourceTimestamp.getTime(), r);
+      byContainer.set(name, rows);
     }
     let written = 0;
-    // Sorted, so two writers needing the same containers take their locks in one order
-    // and cannot deadlock each other.
     for (const name of [...byContainer.keys()].sort()) {
-      await lock?.(name);
-      written += await this.writeContainer(name, byContainer.get(name)!);
+      written += await this.writeContainer(name, [...byContainer.get(name)!.values()]);
     }
     return written;
   }
@@ -162,25 +159,10 @@ export class GridDbTelemetryStore implements TelemetryWriteStore {
     const c = (await store.getContainer(name)) ?? (await store.putContainer(info, false));
     c.setAutoCommit(false);
     try {
-      const ms = rows.map((r) => r.sourceTimestamp.getTime());
-      const rs = await c.query(
-        // TQL selects whole rows or aggregates, never a single column.
-        `select * where source_timestamp >= TO_TIMESTAMP_MS(${Math.min(...ms)})`
-        + ` and source_timestamp <= TO_TIMESTAMP_MS(${Math.max(...ms)})`,
-      ).fetch(false);
-      const present = new Set<number>();
-      while (rs.hasNext()) present.add((rs.next()[0] as Date).getTime());
-      const fresh = new Map<number, MirrorReading>();
-      for (const r of rows) {
-        const k = r.sourceTimestamp.getTime();
-        // First wins within the batch too: queue order is insert order.
-        if (!present.has(k) && !fresh.has(k)) fresh.set(k, r);
-      }
-      if (fresh.size) {
-        await c.multiPut([...fresh.values()].map((r) => [r.sourceTimestamp, r.value, r.unit, r.receivedAt, r.source]));
-      }
+      // A row key put replaces the row: what QGDB1 measured as GridDB's own resend rule.
+      await c.multiPut(rows.map((r) => [r.sourceTimestamp, r.value, r.unit, r.receivedAt, r.source]));
       await c.commit();
-      return fresh.size;
+      return rows.length;
     } catch (err) {
       await c.abort().catch(() => undefined);
       throw err;
