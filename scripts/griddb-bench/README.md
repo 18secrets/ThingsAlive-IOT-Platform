@@ -1,6 +1,6 @@
 # QGDB1 — GridDB vs partitioned Postgres for `telemetry_reading`
 
-The benchmark D64 is gated on. Same synthetic data into both stores, then size, ingest,
+The benchmark D65 is gated on. Same synthetic data into both stores, then size, ingest,
 reads, resend behaviour and retention. Nothing here is part of the app build; it runs in
 Docker with its own `package.json`.
 
@@ -29,7 +29,7 @@ resources. Postgres is 18, the version Railway runs.
 
 | Step | What | Decision |
 |---|---|---|
-| `load` | batched ingest rate, all series | D12, D64 |
+| `load` | batched ingest rate, all series | D12, D65 |
 | `count` / size | rows, Postgres heap and total incl. indexes; GridDB `storeTotalUse` | D13 |
 | `resend` | the same reading again: once an hour late, once with a new value | G06, ingest dedupe |
 | `reads` | machine page: 12 h × 8 signals (D29); replay: 90 days × all signals (D28), median of 5 after a warm-up | D28, D29 |

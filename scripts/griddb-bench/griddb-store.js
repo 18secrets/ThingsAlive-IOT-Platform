@@ -1,5 +1,5 @@
 'use strict';
-// The GridDB side follows D64: one TimeSeries container per series, row key is the
+// The GridDB side follows D65: one TimeSeries container per series, row key is the
 // reading's source timestamp. The tenant, IMEI and signal live in the container name,
 // so they are stored once per series rather than once per row — that is most of the
 // expected storage difference, and it is a property of the design, not of the engine.
@@ -15,7 +15,7 @@ function connect() {
   });
 }
 
-// Container names allow [A-Za-z0-9_]; anything else is replaced, and D64 requires the
+// Container names allow [A-Za-z0-9_]; anything else is replaced, and D65 requires the
 // real store to refuse a name that does not round-trip. The bench data is all safe.
 const nameOf = (s) => `tr_${cfg.tenant}_${s.imei}_${s.signal}`.replace(/[^A-Za-z0-9_]/g, '_');
 
