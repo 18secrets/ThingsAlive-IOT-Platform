@@ -25,7 +25,7 @@ services:
     build: { context: ., dockerfile: runner.Dockerfile }
     platform: linux/amd64
     environment:
-      PG_URL: postgres://postgres:bench@postgres:5432/bench
+      PG_URL: postgres://postgres:bench@postgres:5432/bench  # scan-allow: throwaway password of the local bench container
       GRIDDB_CLUSTER: dockerGridDB
       GRIDDB_MEMBER: griddb:10001
       BENCH_LABEL: ${BENCH_LABEL:-unlabelled}
