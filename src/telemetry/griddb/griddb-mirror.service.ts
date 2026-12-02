@@ -79,17 +79,7 @@ export class GriddbMirrorService {
         );
         let written = 0;
         if (rows.length) {
-          // One writer per GridDB container at a time. The lock is Postgres's, held to the
-          // end of this transaction: the GridDB Node binding offers no row lock that holds
-          // (QGDB3 found `fetch(true)` let a second writer straight through), and every
-          // GridDB write already happens inside one of these transactions. Taken in sorted
-          // order, so two passes needing the same containers cannot deadlock.
-          for (const c of [...new Set(rows.map((r) => containerName(toReading(r))))].sort()) {
-            await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${c}`]);
-          }
-          const current = await currentValues(m, rows);
-          written = await store.write(current.map(toReading));
-          await noteSeries(m, current);
+          written = await writeCurrent(m, store, rows);
           await m.query(`DELETE FROM griddb_mirror_queue WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
         }
         await m.query(
@@ -174,13 +164,43 @@ export class GriddbMirrorService {
   }
 }
 
+/** Which reading: what the mirror's queue and the history back-fill both hand over. */
+export interface ReadingKey {
+  tenant_id: string;
+  imei: string;
+  signal: string;
+  source_timestamp: Date;
+}
+
+/**
+ * The one way a reading reaches GridDB while Postgres holds readings: the mirror and the
+ * history back-fill both call it, so they cannot disagree about one.
+ *
+ * One writer per GridDB container at a time. The lock is Postgres's, held to the end of
+ * the caller's transaction: the GridDB Node binding offers no row lock that holds (QGDB3
+ * found `fetch(true)` let a second writer straight through), and every GridDB write
+ * happens inside one of these transactions. Taken in sorted order, so two writers needing
+ * the same containers cannot deadlock. The value written is read after the locks, so a
+ * revision committed meanwhile is the one written, whichever writer gets there first.
+ */
+export async function writeCurrent(m: EntityManager, store: TelemetryWriteStore, keys: ReadingKey[]): Promise<number> {
+  if (!keys.length) return 0;
+  for (const c of [...new Set(keys.map((r) => containerName(toReading(r as QueueRow))))].sort()) {
+    await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${c}`]);
+  }
+  const current = await currentValues(m, keys);
+  const written = await store.write(current.map(toReading));
+  await noteSeries(m, current);
+  return written;
+}
+
 /**
  * What Postgres holds now for each queued reading. A reading gone since it was queued
  * (its partition dropped under retention) has nothing to write. The outer bounds let the
  * planner prune partitions; the join alone would probe every month.
  */
-async function currentValues(m: EntityManager, rows: QueueRow[]): Promise<QueueRow[]> {
-  const keys = new Map<string, QueueRow>();
+async function currentValues(m: EntityManager, rows: ReadingKey[]): Promise<QueueRow[]> {
+  const keys = new Map<string, ReadingKey>();
   for (const r of rows) keys.set(`${r.imei}\u0000${r.signal}\u0000${new Date(r.source_timestamp).getTime()}`, r);
   const list = [...keys.values()];
   const ts = list.map((r) => new Date(r.source_timestamp).getTime());
