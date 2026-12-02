@@ -152,12 +152,28 @@ describeDb('griddb history back-fill', () => {
   });
 
   it('two steps fired together both settle, and no reading is copied twice', async () => {
+    // The first step is held inside its GridDB write, the month's row still locked, until
+    // the second has had its turn. Fired bare, the first could commit before the second
+    // began (it did on CI), and the test would prove nothing about the lock.
     const store = new FakeStore();
+    let entered!: () => void;
+    const inWrite = new Promise<void>((r) => { entered = r; });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const write = store.write.bind(store);
+    store.write = async (readings) => { entered(); await gate; return write(readings); };
     const svc = () => new GriddbBackfillService(app, store);
-    const results = await Promise.allSettled([svc().step(NOW, 200, 2), svc().step(NOW, 200, 2)]);
+
+    const first = svc().step(NOW, 200, 2);
+    await inWrite;
+    const second = svc().step(NOW, 200, 2);
+    // SKIP LOCKED answers at once. A step that waited on the lock instead would still be
+    // waiting here, and would verify the month once released, so it would not be null.
+    await Promise.race([second, new Promise((r) => setTimeout(r, 1_000))]);
+    release();
+    const results = await Promise.allSettled([first, second]);
     expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
-    // SKIP LOCKED: the second step found the month taken and did nothing.
-    expect(results.filter((r) => r.status === 'fulfilled' && r.value === null)).toHaveLength(1);
+    expect(results.map((r) => (r.status === 'fulfilled' ? r.value?.status ?? null : 'failed'))).toEqual(['verifying', null]);
     expect(store.writes).toBe(120);
   });
 
