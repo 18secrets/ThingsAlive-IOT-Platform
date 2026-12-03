@@ -22,6 +22,7 @@ interface GsContainer {
 interface GsStore {
   getContainer(name: string): Promise<GsContainer | null>;
   putContainer(info: unknown, modifiable?: boolean): Promise<GsContainer>;
+  dropContainer(name: string): Promise<void>;
 }
 interface GsModule {
   StoreFactory: { getInstance(): { getStore(props: Record<string, string>): GsStore } };
@@ -128,7 +129,17 @@ export interface BackfillStore extends TelemetryWriteStore {
   count(key: SeriesKey, month: Date, before: Date): Promise<number>;
 }
 
-export class GridDbTelemetryStore implements BackfillStore, SeriesBackend {
+/**
+ * D14's expiry in GridDB: reads a month to archive it, counts it to prove the archive, and
+ * drops it. Only `GriddbExpiryService` calls `drop`, after `griddb_expire_month` accepted
+ * the proof, holding the month's container locks.
+ */
+export interface ExpiryStore extends BackfillStore, SeriesBackend {
+  /** Removes that month's container of the series; nothing when there is none. */
+  drop(key: SeriesKey, month: Date): Promise<void>;
+}
+
+export class GridDbTelemetryStore implements ExpiryStore {
   private store: GsStore | null = null;
   private gs: GsModule | null = null;
 
@@ -209,6 +220,12 @@ export class GridDbTelemetryStore implements BackfillStore, SeriesBackend {
     // (checked against GridDB 5.6 with griddb-node-api 0.8.6).
     const agg = rs.next() as unknown as { get(t: unknown): number | bigint };
     return Number(agg.get(gs.Type.LONG));
+  }
+
+  async drop(key: SeriesKey, month: Date): Promise<void> {
+    const { store } = await this.open();
+    const name = containerName({ ...key, sourceTimestamp: month });
+    if (await store.getContainer(name)) await store.dropContainer(name);
   }
 
   private async select(key: SeriesKey, month: Date, tql: string): Promise<SeriesRow[]> {

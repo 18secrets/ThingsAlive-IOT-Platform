@@ -161,10 +161,10 @@ export class TelemetryArchiveService {
     const done: { tenantId: string; rows: number; part: number }[] = [];
     for (const { tenant_id: tenantId, n } of counts) {
       const latest = await runTenantSpanning(this.ds, 'telemetry archive: latest', (m) => m.getRepository(TelemetryArchive).findOne({
-        where: { tenantId, month: from.toISOString().slice(0, 10) }, order: { part: 'DESC' },
+        where: { tenantId, month: from.toISOString().slice(0, 10), store: 'postgres' }, order: { part: 'DESC' },
       }));
       if (latest?.verifiedAt && Number(latest.rowCount) === Number(n)) continue;
-      const part = (latest?.part ?? 0) + 1;
+      const part = await nextPart(this.ds, tenantId, month);
       const archive = await this.exportTenantMonth(tenantId, month, part, now);
       await this.verify(archive);
       done.push({ tenantId, rows: Number(archive.rowCount), part });
@@ -241,36 +241,58 @@ export class TelemetryArchiveService {
    * count still matches the database.
    */
   private async verify(archive: TelemetryArchive): Promise<void> {
-    const dir = mkdtempSync(join(tmpdir(), 'ta-verify-'));
-    const file = join(dir, 'part.parquet');
-    let problem: string | null = null;
-    try {
-      await this.storage.get(archive.objectKey, file);
-      const reader = await ParquetReader.openFile(file);
-      const cursor = reader.getCursor();
-      const hash = createHash('sha256');
-      let rows = 0;
-      for (let row = await cursor.next(); row; row = await cursor.next()) {
-        const r = row as ArchiveRow;
-        const clean: ArchiveRow = {};
-        for (const f of FIELDS) {
-          const v = r[f] ?? null;
-          clean[f] = (f === 'source_timestamp' || f === 'received_at') && v !== null ? new Date(v as Date) : v;
-        }
-        hash.update(canonical(clean));
-        rows += 1;
-      }
-      await reader.close();
-      if (rows !== Number(archive.rowCount)) problem = `object holds ${rows} row(s), ${archive.rowCount} were written`;
-      else if (hash.digest('hex') !== archive.checksum) problem = 'checksum of the object differs from what was written';
-    } catch (err) {
-      problem = `object could not be read back: ${(err as Error).message}`;
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const problem = await checkArchiveObject(this.storage, archive);
     await runTenantSpanning(this.ds, 'telemetry archive: verify', (m) => m.getRepository(TelemetryArchive).update(
       { id: archive.id }, problem ? { verifyError: problem } : { verifiedAt: new Date(), verifyError: null },
     ));
     if (problem) throw new Error(`${archive.objectKey}: ${problem}`);
   }
 }
+
+/**
+ * Reads an archive's object back — not the local file, which proves only that the write
+ * began — and recomputes count and checksum. Null when both match what was recorded;
+ * otherwise what is wrong. Shared by both stores' archivers (D14, D65).
+ */
+export async function checkArchiveObject(storage: ArchiveStorage, archive: TelemetryArchive): Promise<string | null> {
+  const dir = mkdtempSync(join(tmpdir(), 'ta-verify-'));
+  const file = join(dir, 'part.parquet');
+  let problem: string | null = null;
+  try {
+    await storage.get(archive.objectKey, file);
+    const reader = await ParquetReader.openFile(file);
+    const cursor = reader.getCursor();
+    const hash = createHash('sha256');
+    let rows = 0;
+    for (let row = await cursor.next(); row; row = await cursor.next()) {
+      const r = row as ArchiveRow;
+      const clean: ArchiveRow = {};
+      for (const f of FIELDS) {
+        const v = r[f] ?? null;
+        clean[f] = (f === 'source_timestamp' || f === 'received_at') && v !== null ? new Date(v as Date) : v;
+      }
+      hash.update(canonical(clean));
+      rows += 1;
+    }
+    await reader.close();
+    if (rows !== Number(archive.rowCount)) problem = `object holds ${rows} row(s), ${archive.rowCount} were written`;
+    else if (hash.digest('hex') !== archive.checksum) problem = 'checksum of the object differs from what was written';
+  } catch (err) {
+    problem = `object could not be read back: ${(err as Error).message}`;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return problem;
+}
+
+/** The next part number for an account's month, across both stores: parts are unique per account and month. */
+export async function nextPart(ds: DataSource, tenantId: string, month: Date): Promise<number> {
+  const [row] = await runTenantSpanning(ds, 'telemetry archive: next part', (m) => m.query(
+    `SELECT coalesce(max("part"), 0) + 1 AS part FROM "telemetry_archive" WHERE "tenant_id" = $1 AND "month" = $2::date`,
+    [tenantId, month.toISOString().slice(0, 10)],
+  ));
+  return Number(row.part);
+}
+
+export { canonical as canonicalArchiveRow, FIELDS as ARCHIVE_FIELDS };
+export type { ArchiveRow };

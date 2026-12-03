@@ -1006,6 +1006,25 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   the existing email fires from the write path. Trimming a device's readings (the demo's
   'new' machines, none today) is refused in this mode; D14's expiry is how GridDB loses
   readings.
+- **The comparison shift was waived, 2026-12-03.** Tapas chose to flip reads and writes on
+  Development without the shift of `compare` mode this decision asked for ("Yes, flip now,
+  skip compare"). The back-fill had matched all eleven months by count. So GridDB's answers
+  were never compared with Postgres's under live traffic, and anyone chasing a reading that
+  looks wrong should start there.
+- **Expiry, built 2026-12-03 (`GriddbExpiryService`, migration `1767300000000`).** A daily
+  pass on the scheduler, behind the same `TELEMETRY_ARCHIVE_ENABLED` as Postgres's archive,
+  because D14 is one rule and turning it on for one store would leave the two holding
+  different months without anyone choosing that. Per month past the hot window, per account:
+  readings to Parquet under `tenants/<id>/telemetry/<yyyy-mm>/griddb-part-<n>.parquet`, in
+  the Postgres archiver's format with the binding of the time, read back and checked. A
+  GridDB reading has no `id`, so the file's is `imei|signal|epoch ms`. Then the expiry
+  takes every one of the month's container locks, counts each container, and asks
+  `griddb_expire_month` to accept the totals. The database refuses unless every account the
+  catalog lists for the month has a total equal to its newest verified GridDB archive, the
+  series counted are all the series listed, the month ended at least 31 days ago, and the
+  caller is tenant-spanning. Only then are the containers dropped, before that transaction
+  commits. Archives now carry `store`, and `drop_archived_telemetry_partition` accepts only
+  Postgres's: a GridDB archive is not proof that a Postgres partition was exported.
 - **The trigger cannot fill the disk.** It enqueues only while the mirror's heartbeat is
   under ten minutes old. A stopped mirror means a gap in GridDB, logged and back-filled,
   never an unbounded queue (28 Nov's full disk is the failure being avoided).
