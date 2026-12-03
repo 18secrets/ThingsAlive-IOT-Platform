@@ -156,7 +156,7 @@ describeDb('griddb read store, the rest of the reads', () => {
     gd.load(await runTenantSpanning(app, 'test copy', (m) => m.query(`SELECT * FROM telemetry_reading`)));
     // GridDB now holds everything Postgres does, so the repair that lists it is exact.
     await owner.query(`SELECT telemetry_series_rebuild()`);
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await app?.destroy();

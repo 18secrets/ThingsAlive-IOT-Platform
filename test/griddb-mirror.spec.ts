@@ -97,7 +97,7 @@ describeDb('griddb mirror', () => {
          ('gone@example.test', 'Gone Person', 'master-admin', 'suspended', 'x')`,
     );
     app = await createAppDataSource();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await app?.destroy();

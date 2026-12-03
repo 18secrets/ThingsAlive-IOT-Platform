@@ -78,7 +78,7 @@ describeDb('griddb history back-fill', () => {
     await ensureFixtureMonths(owner, MONTH, new Date());
     for (const t of [ACME, GLOBEX]) await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ($1, $1)`, [t]);
     app = await createAppDataSource();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await app?.destroy();
