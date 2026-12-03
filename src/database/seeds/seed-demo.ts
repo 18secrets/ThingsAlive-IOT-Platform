@@ -27,6 +27,8 @@ import { EquipmentProjection } from '../../projection/entities/equipment-project
 import { SensorMapProjection } from '../../projection/entities/sensor-map-projection.entity';
 import { TenantMap } from '../../projection/entities/tenant-map.entity';
 import { runTenantSpanning } from '../../scope/tenant-session';
+import { NewReading } from '../../telemetry/store/telemetry-store';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 import { siteLayoutProblems, SiteLayoutWidget } from '../../catalog/services/class-layout';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { SignalBindingVersion } from '../../signal-binding/entities/signal-binding-version.entity';
@@ -619,12 +621,8 @@ async function seedTelemetry(ds: DataSource, now: Date): Promise<void> {
         const run = latestOperatingRun(times, BREACH_TAIL.length);
         run.slice(-BREACH_TAIL.length).forEach((t, i) => { values[times.indexOf(t)] = BREACH_TAIL[i]; });
       }
-      await runTenantSpanning(ds, 'seed:demo telemetry', (m) => m.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-           SELECT $1, $2, $3, v, $4, ts, ts, 'simulated'
-             FROM unnest($5::timestamptz[], $6::double precision[]) AS r(ts, v)`,
-        [DEMO_TENANT, imeiOf(machine), s.signal, s.unit, times.map((t) => new Date(t).toISOString()), values],
-      ));
+      await runTenantSpanning(ds, 'seed:demo telemetry', (m) => telemetry.insertReadings(
+        m, simulated(imeiOf(machine), s.signal, s.unit, times, values)));
     }
   }
 }
@@ -640,13 +638,10 @@ async function raiseAlerts(ds: DataSource, alerts: AlertService, now: Date): Pro
     if (!run.length) continue;
     const windowStart = new Date(run[0]);
     const windowEnd = new Date(run[run.length - 1] + STEP_MS);
-    const rows: { signal: string; value: number; unit: string; ts: Date }[] = await runTenantSpanning(
-      ds, 'seed:demo alert window', (m) => m.query(
-        `SELECT signal, value, unit, source_timestamp AS ts FROM telemetry_reading
-          WHERE tenant_id = $1 AND imei = $2 AND source_timestamp > $3 AND source_timestamp < $4
-          ORDER BY source_timestamp`,
-        [DEMO_TENANT, imeiOf(machine), new Date(windowStart.getTime() - 1), windowEnd],
-      ),
+    // [windowStart, windowEnd) on millisecond readings is (windowStart - 1 ms, windowEnd - 1 ms].
+    const rows: { signal: string; value: number; unit: string; at: Date }[] = await runTenantSpanning(
+      ds, 'seed:demo alert window', (m) => telemetry.deviceWindow(
+        m, DEMO_TENANT, imeiOf(machine), new Date(windowStart.getTime() - 1), new Date(windowEnd.getTime() - 1)),
     );
     if (!rows.length) continue;
     await alerts.evaluateWindow({
@@ -655,7 +650,7 @@ async function raiseAlerts(ds: DataSource, alerts: AlertService, now: Date): Pro
       windowStart, windowEnd,
       readings: rows.map((r) => ({
         imei: imeiOf(machine), signal: r.signal, value: Number(r.value), unit: r.unit,
-        sourceTimestamp: new Date(r.ts).toISOString(),
+        sourceTimestamp: new Date(r.at).toISOString(),
       })),
       predictions: [], chains: [],
     });
@@ -704,9 +699,7 @@ export async function topUpDemo(
 
   for (const machine of DEMO_MACHINES.filter((m) => m.endDaysAgo === 0)) {
     const imei = imeiOf(machine);
-    const [{ last }] = await runTenantSpanning(ds, 'seed:demo top-up last reading', (m) => m.query(
-      `SELECT max(source_timestamp) AS last FROM telemetry_reading WHERE tenant_id = $1 AND imei = $2`, [DEMO_TENANT, imei],
-    ));
+    const last = await runTenantSpanning(ds, 'seed:demo top-up last reading', (m) => telemetry.newestReadingAt(m, DEMO_TENANT, imei));
     if (!last) continue;
     const times: number[] = [];
     for (let t = new Date(last).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
@@ -726,15 +719,8 @@ export async function topUpDemo(
         const noise = prng(Number(machine.externalId.slice(-2)) * 101 + index + Math.floor(t / STEP_MS) * 7919);
         return demoValue(machine, s.signal, t, nowMs, noise);
       });
-      const rows: unknown[] = await runTenantSpanning(ds, 'seed:demo top-up telemetry', (m) => m.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-           SELECT $1, $2, $3, v, $4, ts, ts, 'simulated'
-             FROM unnest($5::timestamptz[], $6::double precision[]) AS r(ts, v)
-         ON CONFLICT DO NOTHING
-         RETURNING 1`,
-        [DEMO_TENANT, imei, s.signal, s.unit, times.map((t) => new Date(t).toISOString()), values],
-      ));
-      count += rows.length;
+      count += await runTenantSpanning(ds, 'seed:demo top-up telemetry', (m) => telemetry.insertReadings(
+        m, simulated(imei, s.signal, s.unit, times, values)));
     }
 
     for (const [index, s] of DEMO_CONTINUED_SIGNALS.entries()) {
@@ -744,11 +730,8 @@ export async function topUpDemo(
     written[machine.externalId] = count;
 
     if (machine.state === 'new') {
-      const result = await runTenantSpanning(ds, 'seed:demo top-up trim', (m) => m.query(
-        `DELETE FROM telemetry_reading WHERE tenant_id = $1 AND imei = $2 AND source_timestamp < $3`,
-        [DEMO_TENANT, imei, new Date(nowMs - machine.historyDays * DAY_MS)],
-      ));
-      trimmed += Array.isArray(result) ? Number(result[1] ?? 0) : 0;
+      trimmed += await runTenantSpanning(ds, 'seed:demo top-up trim', (m) => telemetry.trimBefore(
+        m, DEMO_TENANT, imei, new Date(nowMs - machine.historyDays * DAY_MS)));
     }
   }
   for (const [externalId, n] of Object.entries(await topUpFleet(ds, nowMs))) written[externalId] = n;
@@ -764,12 +747,17 @@ export async function topUpDemo(
 async function continueSignal(
   ds: DataSource, machine: DemoMachine, imei: string, signal: string, nowMs: number, seed: number,
 ): Promise<number> {
-  const [last] = await runTenantSpanning(ds, 'seed:demo top-up last continued reading', (m) => m.query(
-    `SELECT source_timestamp AS since, unit FROM telemetry_reading WHERE tenant_id = $1 AND imei = $2 AND signal = $3
-      ORDER BY source_timestamp DESC LIMIT 1`,
-    [DEMO_TENANT, imei, signal],
-  )) as { since: Date; unit: string }[];
-  if (!last) return 0;
+  // Its time first, then its unit from the readings at that one instant: asking for the
+  // newest of every signal since ever would read the device's whole history.
+  const found = await runTenantSpanning(ds, 'seed:demo top-up last continued reading', async (m) => {
+    const at = await telemetry.newestReadingAt(m, DEMO_TENANT, imei, { signals: [signal] });
+    if (!at) return null;
+    const rows: { signal: string; at: Date; unit: string }[] =
+      await telemetry.latestPerDeviceSignal(m, DEMO_TENANT, [imei], new Date(at.getTime() - 1));
+    return rows.find((r) => r.signal === signal) ?? null;
+  });
+  if (!found) return 0;
+  const last = { since: found.at, unit: found.unit };
   const times: number[] = [];
   for (let t = new Date(last.since).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
   if (!times.length) return 0;
@@ -777,15 +765,15 @@ async function continueSignal(
     await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
   }
   const values = times.map((t) => demoValue(machine, signal, t, nowMs, prng(seed + Math.floor(t / STEP_MS) * 7919)));
-  const rows: unknown[] = await runTenantSpanning(ds, 'seed:demo top-up continued telemetry', (m) => m.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       SELECT $1, $2, $3, v, $4, ts, ts, 'simulated'
-         FROM unnest($5::timestamptz[], $6::double precision[]) AS r(ts, v)
-     ON CONFLICT DO NOTHING
-     RETURNING 1`,
-    [DEMO_TENANT, imei, signal, last.unit, times.map((t) => new Date(t).toISOString()), values],
-  ));
-  return rows.length;
+  return runTenantSpanning(ds, 'seed:demo top-up continued telemetry', (m) => telemetry.insertReadings(
+    m, simulated(imei, signal, last.unit, times, values)));
+}
+
+/** A demo series as readings: simulated, and arriving the moment they are dated. */
+function simulated(imei: string, signal: string, unit: string, times: number[], values: number[]): NewReading[] {
+  return times.map((t, i) => ({
+    tenantId: DEMO_TENANT, imei, signal, value: values[i], unit, at: new Date(t), receivedAt: new Date(t), source: 'simulated',
+  }));
 }
 
 /**

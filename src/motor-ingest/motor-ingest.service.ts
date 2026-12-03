@@ -9,6 +9,7 @@ import { AlertService } from '../alert/services/alert.service';
 import { LOGGER_OFFLINE_SECONDS } from '../page/live-machine';
 import { recordMotorFaults } from './motor-fault-codes';
 import { telemetry } from '../telemetry/store/telemetry-store.factory';
+import { NewReading } from '../telemetry/store/telemetry-store';
 
 const store = telemetry;
 
@@ -397,12 +398,9 @@ export class MotorIngestService {
         GROUP BY 1`,
       [deviceId, minutes.map((t) => new Date(t))],
     );
-    const values: unknown[] = [];
-    const tuples: string[] = [];
+    const readings: NewReading[] = [];
     const add = (signal: string, unit: string | null, value: number, minute: Date) => {
-      const o = values.length;
-      values.push(owner.tenant_id, deviceId, signal, value, unit, minute, now);
-      tuples.push(`($${o + 1}, $${o + 2}, $${o + 3}, $${o + 4}, $${o + 5}, $${o + 6}, $${o + 7}, 'live')`);
+      readings.push({ tenantId: owner.tenant_id, imei: deviceId, signal, value, unit, at: minute, receivedAt: now, source: 'live' });
     };
     for (const row of rows) {
       MINUTE_SIGNALS.forEach((s, i) => {
@@ -428,7 +426,7 @@ export class MotorIngestService {
       add('trip_supply', 'trips', Number(row.tripSupply), minute);
       add('trip_overtemp', 'trips', Number(row.tripOvertemp), minute);
     }
-    if (tuples.length) await upsertTelemetry(m, tuples, values);
+    if (readings.length) await store.upsertMinutes(m, readings);
     await this.writeStartsLastHour(m, deviceId, minutes, now, owner);
   }
 
@@ -444,14 +442,11 @@ export class MotorIngestService {
     const rows: { minute: Date; starts: string }[] = await store.startsInHourBefore(
       m, owner.tenant_id, deviceId, minutes.map((t) => new Date(t)),
     );
-    const values: unknown[] = [];
-    const tuples: string[] = [];
-    for (const r of rows) {
-      const o = values.length;
-      values.push(owner.tenant_id, deviceId, 'starts_last_hour', Number(r.starts), 'starts', new Date(r.minute), now);
-      tuples.push(`($${o + 1}, $${o + 2}, $${o + 3}, $${o + 4}, $${o + 5}, $${o + 6}, $${o + 7}, 'live')`);
-    }
-    if (tuples.length) await upsertTelemetry(m, tuples, values);
+    const readings: NewReading[] = rows.map((r) => ({
+      tenantId: owner.tenant_id, imei: deviceId, signal: 'starts_last_hour', value: Number(r.starts), unit: 'starts',
+      at: new Date(r.minute), receivedAt: now, source: 'live',
+    }));
+    if (readings.length) await store.upsertMinutes(m, readings);
   }
 
   /**
@@ -568,21 +563,18 @@ export class MotorIngestService {
         const growth = (current: number | null, before: number | null | undefined) =>
           current == null ? null : before == null ? 0 : current >= before ? current - before : current;
         const minute = new Date(Math.floor(new Date(u.received_at).getTime() / 60_000) * 60_000);
-        const values: unknown[] = [];
-        const tuples: string[] = [];
+        const readings: NewReading[] = [];
         for (const [signal, value] of [
           ['logger_records_lost', growth(u.lost, previous?.lost)],
           ['logger_records_dropped', growth(u.dropped, previous?.dropped)],
         ] as const) {
           if (value === null) continue;
-          const o = values.length;
-          values.push(owner.tenant_id, u.device_id, signal, value, 'records', minute, now);
-          tuples.push(`($${o + 1}, $${o + 2}, $${o + 3}, $${o + 4}, $${o + 5}, $${o + 6}, $${o + 7}, 'live')`);
+          readings.push({ tenantId: owner.tenant_id, imei: u.device_id, signal, value, unit: 'records', at: minute, receivedAt: now, source: 'live' });
         }
-        if (tuples.length) {
+        if (readings.length) {
           await m.query(`SELECT ensure_telemetry_partition($1::date)`, [minute.toISOString().slice(0, 7) + '-01']);
           // Two uploads in one minute: the minute's growth is their sum, not the last one's.
-          await store.addToMinutes(m, tuples, values);
+          await store.addToMinutes(m, readings);
         }
       }
       // Unassigned loggers' uploads are marked too: their counters describe a period no
@@ -593,6 +585,3 @@ export class MotorIngestService {
   }
 }
 
-function upsertTelemetry(m: EntityManager, tuples: string[], values: unknown[]): Promise<void> {
-  return store.upsertMinutes(m, tuples, values);
-}

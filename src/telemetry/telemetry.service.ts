@@ -3,7 +3,8 @@ import { DataSource, EntityManager } from 'typeorm';
 import { TelemetryBatchEnvelope } from '../projection/contracts/contracts';
 import { SensorMapProjection } from '../projection/entities/sensor-map-projection.entity';
 import { ProjectionRejection } from '../projection/entities/projection-rejection.entity';
-import { TelemetryReading } from './telemetry-reading.entity';
+import { NewReading } from './store/telemetry-store';
+import { telemetry } from './store/telemetry-store.factory';
 import { runTenantSpanning } from '../scope/tenant-session';
 
 export interface IngestResult {
@@ -74,7 +75,7 @@ export class TelemetryService {
       receivedAt.getUTCFullYear(), receivedAt.getUTCMonth() - MAX_BACKFILL_MONTHS, 1,
     ));
 
-    const rows: (Partial<TelemetryReading> & { sourceTimestamp: Date })[] = [];
+    const rows: NewReading[] = [];
     for (const r of envelope.readings) {
       const tenantId = tenantByImei.get(r.imei);
       if (!tenantId) {
@@ -115,7 +116,7 @@ export class TelemetryService {
         signal: r.signal,
         value: r.value,
         unit: r.unit ?? null,
-        sourceTimestamp,
+        at: sourceTimestamp,
         receivedAt,
         source: envelope.source,
       });
@@ -134,20 +135,13 @@ export class TelemetryService {
     // wherever the server's local zone sits behind UTC, silently building the wrong
     // partition every time.
     const months = new Set(rows.map((r) =>
-      `${r.sourceTimestamp.getUTCFullYear()}-${String(r.sourceTimestamp.getUTCMonth() + 1).padStart(2, '0')}-01`));
+      `${r.at.getUTCFullYear()}-${String(r.at.getUTCMonth() + 1).padStart(2, '0')}-01`));
     for (const month of months) {
       await m.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
     }
 
-    const inserted = await m
-      .createQueryBuilder()
-      .insert()
-      .into(TelemetryReading)
-      .values(rows)
-      .orIgnore() // ON CONFLICT DO NOTHING — the unique index decides, not a prior read.
-      .execute();
-
-    result.accepted = inserted.identifiers.filter(Boolean).length;
+    // The first copy stands: Postgres's unique index, or GridDB's read under the container lock.
+    result.accepted = await telemetry.insertReadings(m, rows);
     result.duplicates = rows.length - result.accepted;
     if (result.duplicates) {
       this.logger.debug(`${result.duplicates} duplicate reading(s) ignored (${envelope.source}).`);

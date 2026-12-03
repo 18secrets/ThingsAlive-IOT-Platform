@@ -1,14 +1,15 @@
 import { Logger } from '@nestjs/common';
-import { GridDbTelemetryStore, gridDbConfigFromEnv, SeriesBackend } from '../griddb/griddb-store';
+import { GridDbTelemetryStore, gridDbConfigFromEnv, SeriesBackend, TelemetryWriteStore } from '../griddb/griddb-store';
 import { ComparingTelemetryStore } from './comparing-telemetry-store';
 import { GRIDDB_READ_METHODS, GriddbTelemetryStore } from './griddb-telemetry-store';
 import { PostgresTelemetryStore } from './postgres-telemetry-store';
 import { TelemetryStore } from './telemetry-store';
 
 export type ReadMode = 'postgres' | 'compare' | 'griddb';
+export type WriteMode = 'postgres' | 'griddb';
 
 const logger = new Logger('TelemetryStore');
-let current: { store: TelemetryStore; mode: ReadMode; comparison: ComparingTelemetryStore | null } | null = null;
+let current: { store: TelemetryStore; mode: ReadMode; write: WriteMode; comparison: ComparingTelemetryStore | null } | null = null;
 
 /**
  * The store every reader asks, chosen once per process by TELEMETRY_STORE_READ (D65):
@@ -35,36 +36,62 @@ export function telemetryReadMode(): ReadMode {
   return current!.mode;
 }
 
+/**
+ * Where writes go, chosen once per process by TELEMETRY_STORE_WRITE (D65's flip):
+ * `postgres` (the default; the mirror copies to GridDB) or `griddb` (Postgres stops
+ * holding readings). `griddb` only together with TELEMETRY_STORE_READ=griddb: a process
+ * writing to GridDB and reading Postgres would not see what it had just written.
+ */
+export function telemetryWriteMode(): WriteMode {
+  telemetryStore();
+  return current!.write;
+}
+
 /** Tests choose the mode and the GridDB stand-in; production never calls this. */
-export function setTelemetryStoreForTests(env: NodeJS.ProcessEnv, backend: SeriesBackend | null): TelemetryStore {
+export function setTelemetryStoreForTests(
+  env: NodeJS.ProcessEnv, backend: (SeriesBackend & Partial<TelemetryWriteStore>) | null,
+): TelemetryStore {
   current = build(env, backend);
   return current.store;
 }
 
-function build(env: NodeJS.ProcessEnv, backend: SeriesBackend | null) {
+function build(env: NodeJS.ProcessEnv, backend: (SeriesBackend & Partial<TelemetryWriteStore>) | null) {
   const pg = new PostgresTelemetryStore();
   const asked = `${env.TELEMETRY_STORE_READ ?? 'postgres'}`.trim().toLowerCase();
-  if (asked === 'postgres' || asked === '') return { store: pg as TelemetryStore, mode: 'postgres' as ReadMode, comparison: null };
+  const write = `${env.TELEMETRY_STORE_WRITE ?? 'postgres'}`.trim().toLowerCase();
+  const onPostgres = { store: pg as TelemetryStore, mode: 'postgres' as ReadMode, write: 'postgres' as WriteMode, comparison: null };
+  // Refused loudly, never half taken: a writer flipped on its own would put readings
+  // where this process's readers do not look.
+  if (write !== 'postgres' && write !== '' && (write !== 'griddb' || asked !== 'griddb')) {
+    logger.error(`TELEMETRY_STORE_WRITE="${write}" needs TELEMETRY_STORE_WRITE=griddb with TELEMETRY_STORE_READ=griddb; `
+      + 'writing to Postgres.');
+  }
+  if (asked === 'postgres' || asked === '') return onPostgres;
   if (asked !== 'compare' && asked !== 'griddb') {
     logger.error(`TELEMETRY_STORE_READ="${asked}" is not postgres, compare or griddb; reading from Postgres.`);
-    return { store: pg, mode: 'postgres' as ReadMode, comparison: null };
+    return onPostgres;
   }
   const cfg = backend ? null : gridDbConfigFromEnv(env);
   const gd = backend ?? (cfg ? new GridDbTelemetryStore(cfg) : null);
   if (!gd) {
     logger.error(`TELEMETRY_STORE_READ=${asked} but GRIDDB_HOST/CLUSTER_NAME/USERNAME/PASSWORD are not all set; reading from Postgres.`);
-    return { store: pg, mode: 'postgres' as ReadMode, comparison: null };
+    return onPostgres;
+  }
+  if (asked === 'griddb') {
+    const writer = write === 'griddb' && typeof gd.write === 'function' ? (gd as TelemetryWriteStore) : null;
+    if (write === 'griddb' && !writer) logger.error('TELEMETRY_STORE_WRITE=griddb but the GridDB store cannot write; writing to Postgres.');
+    logger.log(writer ? 'Reading and writing raw telemetry in GridDB; Postgres holds no new readings.' : 'Reading raw telemetry from GridDB.');
+    return {
+      store: new GriddbTelemetryStore(gd, pg, writer) as TelemetryStore, mode: 'griddb' as ReadMode,
+      write: (writer ? 'griddb' : 'postgres') as WriteMode, comparison: null,
+    };
   }
   const griddb = new GriddbTelemetryStore(gd, pg);
-  if (asked === 'griddb') {
-    logger.log('Reading raw telemetry from GridDB.');
-    return { store: griddb as TelemetryStore, mode: 'griddb' as ReadMode, comparison: null };
-  }
   const comparison = new ComparingTelemetryStore(pg, griddb, GRIDDB_READ_METHODS);
   // The verdict D65 waits for is in these lines: one shift of them with nothing differing.
   if (!backend) setInterval(() => logger.log(`Comparison so far: ${comparison.summary()}`), 5 * 60_000).unref();
   logger.log(`Comparing GridDB with Postgres on ${GRIDDB_READ_METHODS.length} read methods; Postgres answers.`);
-  return { store: comparison.asStore(), mode: 'compare' as ReadMode, comparison };
+  return { store: comparison.asStore(), mode: 'compare' as ReadMode, write: 'postgres' as WriteMode, comparison };
 }
 
 /**

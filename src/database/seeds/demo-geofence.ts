@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import { SiteBoundary } from '../../catalog/formula/geofence';
 import { CircleShape, LngLat } from '../../geofence/geometry';
 import { withTenantId } from '../../scope/tenant-session';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
 /**
  * Simulated GPS for the demo account (task QGEO2, fleet map). The demo loggers report
@@ -309,9 +310,13 @@ export async function topUpDemoPositions(
   ds: DataSource, opts: { tenantId: string; stepMs: number; now?: Date },
 ): Promise<{ positions: Record<string, number>; boundaries: number; zones: number }> {
   const nowMs = Math.floor((opts.now ?? new Date()).getTime() / opts.stepMs) * opts.stepMs;
-  const machines: { externalId: string; imei: string; plantId: string | null; plantCode: string | null; typeText: string }[] =
-    await withTenantId(ds, opts.tenantId, (m) => m.query(
-      `SELECT DISTINCT ON (b.external_id) b.external_id AS "externalId", b.imei, p.id AS "plantId", p.code AS "plantCode",
+  type Machine = { externalId: string; imei: string; plantId: string | null; plantCode: string | null; typeText: string };
+  // The SQL's EXISTS, done through the telemetry store: every bound device in name order,
+  // kept when it reported something other than a position inside the hour, then the
+  // first kept per machine, as DISTINCT ON took it.
+  const machines: Machine[] = await withTenantId(ds, opts.tenantId, async (m) => {
+    const candidates: Machine[] = await m.query(
+      `SELECT DISTINCT b.external_id AS "externalId", b.imei, p.id AS "plantId", p.code AS "plantCode",
               concat_ws(' ', e.equipment_class_slug, c.name, e.name) AS "typeText"
          FROM signal_binding_version b
          JOIN equipment_profile e ON e.tenant_id = b.tenant_id AND e.source_system = b.source_system
@@ -319,12 +324,18 @@ export async function topUpDemoPositions(
          LEFT JOIN plant p ON p.id = e.plant_id
          LEFT JOIN client_equipment_class c ON c.tenant_id = e.tenant_id AND c.slug = e.equipment_class_slug
         WHERE b.tenant_id = $1 AND b.status = 'active' AND b.is_primary AND b.valid_to IS NULL AND b.imei IS NOT NULL
-          AND EXISTS (SELECT 1 FROM telemetry_reading r WHERE r.tenant_id = b.tenant_id AND r.imei = b.imei
-                        AND r.signal NOT IN ('latitude', 'longitude')
-                        AND r.source_timestamp > $2 AND r.source_timestamp <= $3)
-        ORDER BY b.external_id, b.imei`,
-      [opts.tenantId, new Date(nowMs - ONLINE_WITHIN_MS), new Date(nowMs)],
-    ));
+        ORDER BY 1, 2`,
+      [opts.tenantId],
+    );
+    const kept = new Map<string, Machine>();
+    for (const c of candidates) {
+      if (kept.has(c.externalId)) continue;
+      const at = await telemetry.newestReadingAt(m, opts.tenantId, c.imei,
+        { exceptSignals: ['latitude', 'longitude'], notAfter: new Date(nowMs) });
+      if (at && at.getTime() > nowMs - ONLINE_WITHIN_MS) kept.set(c.externalId, c);
+    }
+    return [...kept.values()];
+  });
 
   const plants = new Map(machines.filter((x) => x.plantId && x.plantCode).map((x) => [x.plantId!, x.plantCode!]));
   const drawn = await ensureDemoGeofences(ds, opts.tenantId, [...plants].map(([id, code]) => ({ id, code })));
@@ -333,11 +344,7 @@ export async function topUpDemoPositions(
   for (const machine of machines) {
     const centre = demoSiteCentre(machine.plantCode ?? `machine:${machine.externalId}`);
     positions[machine.externalId] = await withTenantId(ds, opts.tenantId, async (m) => {
-      const [{ last }] = await m.query(
-        `SELECT max(source_timestamp) AS last FROM telemetry_reading
-          WHERE tenant_id = $1 AND imei = $2 AND signal = 'latitude' AND source_timestamp <= $3`,
-        [opts.tenantId, machine.imei, new Date(nowMs)],
-      );
+      const last = await telemetry.newestReadingAt(m, opts.tenantId, machine.imei, { signals: ['latitude'], notAfter: new Date(nowMs) });
       const from = last ? Math.max(new Date(last).getTime() + opts.stepMs, nowMs - MAX_BACKFILL_MS) : nowMs;
       const times: number[] = [];
       for (let t = from; t <= nowMs; t += opts.stepMs) times.push(t);
@@ -351,15 +358,10 @@ export async function topUpDemoPositions(
         const [lng, lat] = demoPosition(machine.externalId, centre, t, machine.typeText);
         return [lat, lng];
       });
-      const rows: unknown[] = await m.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-           SELECT $1, $2, u.signal, u.v, 'deg', u.ts, u.ts, 'simulated'
-             FROM unnest($3::text[], $4::double precision[], $5::timestamptz[]) AS u(signal, v, ts)
-         ON CONFLICT DO NOTHING
-         RETURNING 1`,
-        [opts.tenantId, machine.imei, signal, value, at],
-      );
-      return rows.length;
+      return telemetry.insertReadings(m, at.map((ts, i) => ({
+        tenantId: opts.tenantId, imei: machine.imei, signal: signal[i], value: value[i], unit: 'deg',
+        at: new Date(ts), receivedAt: new Date(ts), source: 'simulated',
+      })));
     });
   }
   return { positions, ...drawn };
