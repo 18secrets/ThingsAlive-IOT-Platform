@@ -642,8 +642,7 @@ export class PostgresTelemetryStore implements TelemetryStore {
     if (!rows.length) return 0;
     const inserted: unknown[] = await m.query(
       `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[],
-                              $6::timestamptz[], $7::timestamptz[], $8::text[])
+         ${ROWS}
        ON CONFLICT DO NOTHING
        RETURNING 1`,
       columns(rows),
@@ -676,8 +675,7 @@ export class PostgresTelemetryStore implements TelemetryStore {
     if (!rows.length) return;
     await m.query(
       `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[],
-                              $6::timestamptz[], $7::timestamptz[], $8::text[])
+         ${ROWS}
        ON CONFLICT ("imei", "signal", "source_timestamp") DO UPDATE
          SET "value" = EXCLUDED."value", "received_at" = EXCLUDED."received_at"`,
       columns(rows),
@@ -689,8 +687,7 @@ export class PostgresTelemetryStore implements TelemetryStore {
     if (!rows.length) return;
     await m.query(
       `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[],
-                              $6::timestamptz[], $7::timestamptz[], $8::text[])
+         ${ROWS}
        ON CONFLICT ("imei", "signal", "source_timestamp") DO UPDATE
          SET "value" = "telemetry_reading"."value" + EXCLUDED."value", "received_at" = EXCLUDED."received_at"`,
       columns(rows),
@@ -728,9 +725,35 @@ export class PostgresTelemetryStore implements TelemetryStore {
 }
 
 /** Column arrays for `unnest`, in the insert's column order. */
+/**
+ * Rows as the three writes above take them: each series once, and per row only its
+ * series' index, value and times. Not eight arrays of one entry per row: node-postgres
+ * quotes every element of a text array in JavaScript, and a top-up's 86,000 rows spent
+ * about two seconds re-sending the same five strings (CI's `seed-demo-top-up` timed out
+ * on it). Times go as ISO text, which costs a third of what formatting a `Date` does.
+ * The caller's row order is kept, since writers sort for lock order.
+ */
+const ROWS = `SELECT k.tenant_id, k.imei, k.signal, r.value, k.unit, r.at, r.received, k.source
+           FROM unnest($1::int[], $2::double precision[], $3::timestamptz[], $4::timestamptz[]) WITH ORDINALITY AS r(k, value, at, received, i)
+           JOIN unnest($5::text[], $6::text[], $7::text[], $8::text[], $9::text[]) WITH ORDINALITY AS k(tenant_id, imei, signal, unit, source, n)
+             ON k.n = r.k
+          ORDER BY r.i`;
+
 function columns(rows: NewReading[]): unknown[] {
+  const series = new Map<string, number>();
+  const keys: (string | null)[][] = [[], [], [], [], []];
+  const index = rows.map((r) => {
+    const id = JSON.stringify([r.tenantId, r.imei, r.signal, r.unit, r.source]);
+    let n = series.get(id);
+    if (n === undefined) {
+      n = series.size + 1;
+      series.set(id, n);
+      [r.tenantId, r.imei, r.signal, r.unit, r.source].forEach((v, i) => keys[i].push(v ?? null));
+    }
+    return n;
+  });
   return [
-    rows.map((r) => r.tenantId), rows.map((r) => r.imei), rows.map((r) => r.signal), rows.map((r) => r.value),
-    rows.map((r) => r.unit), rows.map((r) => r.at), rows.map((r) => r.receivedAt), rows.map((r) => r.source),
+    index, rows.map((r) => r.value), rows.map((r) => r.at.toISOString()), rows.map((r) => r.receivedAt.toISOString()),
+    ...keys,
   ];
 }
