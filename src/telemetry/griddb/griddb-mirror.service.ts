@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { MailService } from '../../mail/mail.service';
 import { runTenantSpanning } from '../../scope/tenant-session';
+import { telemetryWriteMode } from '../store/telemetry-store.factory';
 import { containerName, MirrorReading, TelemetryWriteStore } from './griddb-store';
 
 export const GRIDDB_WRITE_STORE = Symbol('GRIDDB_WRITE_STORE');
@@ -82,8 +83,13 @@ export class GriddbMirrorService {
           written = await writeCurrent(m, store, rows);
           await m.query(`DELETE FROM griddb_mirror_queue WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
         }
+        // After the flip the writers say whether GridDB takes data; a ping that gets an
+        // answer must not clear a failure they recorded (GridDB can answer and still
+        // refuse writes, a full disk for one). Before it, a good pass is the proof.
         await m.query(
-          `UPDATE griddb_mirror_state SET heartbeat_at = $1, last_ok_at = $1, failing_since = NULL, last_error = NULL WHERE id = 1`,
+          telemetryWriteMode() === 'griddb'
+            ? `UPDATE griddb_mirror_state SET heartbeat_at = $1, last_ok_at = $1 WHERE id = 1`
+            : `UPDATE griddb_mirror_state SET heartbeat_at = $1, last_ok_at = $1, failing_since = NULL, last_error = NULL WHERE id = 1`,
           [now],
         );
         return { moved: rows.length, written, ok: true };
@@ -130,8 +136,12 @@ export class GriddbMirrorService {
         : `The oldest reading waiting for GridDB is ${Math.round(behindBy / 60_000)} minutes old.`;
       await this.notify(
         'GridDB has stopped taking telemetry',
-        `${why}\n\nReadings are still stored in Postgres while D65's overlap lasts, so nothing is lost yet. `
-        + 'If this lasts ten minutes the queue stops filling, and GridDB will have a gap to back-fill.',
+        telemetryWriteMode() === 'griddb'
+          ? `${why}\n\nPostgres no longer holds readings, so every write of a reading fails and its transaction `
+            + 'rolls back: work that retries (the motor ingest pass, the legacy pull) tries again on its next run, and '
+            + 'a readings import is refused. No new reading is stored anywhere until GridDB takes writes again.'
+          : `${why}\n\nReadings are still stored in Postgres while D65's overlap lasts, so nothing is lost yet. `
+            + 'If this lasts ten minutes the queue stops filling, and GridDB will have a gap to back-fill.',
       );
       this.logger.error(`GridDB down: ${why}`);
       return 'down';

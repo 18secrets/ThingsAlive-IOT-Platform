@@ -989,6 +989,23 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   comparison, then reads flip to GridDB and **writers stop inserting into
   `telemetry_reading`**. Its partitions then age out under D64's retention. No migration
   deletes the table.
+- **The flip, built 2026-12-03 (`TELEMETRY_STORE_WRITE=griddb`, with `TELEMETRY_STORE_READ=griddb`
+  only).** Every writer goes through the port (legacy ingest, the readings import, motor
+  ingest, the site twin, and the demo seeds, by Tapas's choice), and in this mode the
+  port writes GridDB and nothing to `telemetry_reading`. The rule each writer had in SQL
+  is kept in the store: a resend's first copy stands and is counted as a duplicate; a
+  revision replaces the value and arrival time and keeps unit and source; a counter
+  adds. Each is decided under the mirror's own per-container advisory lock, after
+  reading what the container holds. The catalog is written through
+  `telemetry_series_note`, which refuses a tenant session another account's series,
+  since GridDB has no policy to. **Accepted by Tapas, 3 Dec:** GridDB commits before the
+  caller's Postgres transaction, so a rollback after it leaves the readings in GridDB and
+  a retry counts them as duplicates. Nothing is lost; a count can over-state duplicates.
+  A failed write records itself in `griddb_mirror_state` on its own connection, past the
+  rollback, and the next good write clears it; the mirror's ping no longer clears it, so
+  the existing email fires from the write path. Trimming a device's readings (the demo's
+  'new' machines, none today) is refused in this mode; D14's expiry is how GridDB loses
+  readings.
 - **The trigger cannot fill the disk.** It enqueues only while the mirror's heartbeat is
   under ten minutes old. A stopped mirror means a gap in GridDB, logged and back-filled,
   never an unbounded queue (28 Nov's full disk is the failure being avoided).

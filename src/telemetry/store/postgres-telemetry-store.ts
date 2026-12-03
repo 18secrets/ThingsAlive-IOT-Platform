@@ -1,7 +1,7 @@
 import { EntityManager } from 'typeorm';
 import { TelemetryReading } from '../telemetry-reading.entity';
 import {
-  BucketAggregate, MachineRef, Queryable, Reading, TelemetrySegment, TelemetryStore,
+  BucketAggregate, MachineRef, NewReading, Queryable, Reading, TelemetrySegment, TelemetryStore,
 } from './telemetry-store';
 
 const segmentParams = (segments: TelemetrySegment[]) => [
@@ -620,7 +620,36 @@ export class PostgresTelemetryStore implements TelemetryStore {
     );
   }
 
+  /** Seeds' "where did this device stop" (`seed-demo.ts`, `demo-geofence.ts`). */
+  async newestReadingAt(
+    m: Queryable, tenantId: string, imei: string, opts: { signals?: string[]; exceptSignals?: string[]; notAfter?: Date } = {},
+  ): Promise<Date | null> {
+    const [row] = await m.query(
+      `SELECT max("source_timestamp") AS last FROM "telemetry_reading"
+        WHERE "tenant_id" = $1 AND "imei" = $2
+          AND ($3::text[] IS NULL OR "signal" = ANY($3::text[]))
+          AND ($4::text[] IS NULL OR NOT ("signal" = ANY($4::text[])))
+          AND ($5::timestamptz IS NULL OR "source_timestamp" <= $5)`,
+      [tenantId, imei, opts.signals ?? null, opts.exceptSignals ?? null, opts.notAfter ?? null],
+    );
+    return row?.last ? new Date(row.last) : null;
+  }
+
   // ------------------------------------------------- writes
+
+  /** Ingest's, the seeds' and the import's rule: the unique index decides, not a prior read. */
+  async insertReadings(m: Queryable, rows: NewReading[]): Promise<number> {
+    if (!rows.length) return 0;
+    const inserted: unknown[] = await m.query(
+      `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
+         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[],
+                              $6::timestamptz[], $7::timestamptz[], $8::text[])
+       ON CONFLICT DO NOTHING
+       RETURNING 1`,
+      columns(rows),
+    );
+    return inserted.length;
+  }
 
   /** An import's chunk; the duplicates are the rows `RETURNING` did not hand back (`readings-import.service.ts`). */
   async insertImported(
@@ -643,24 +672,28 @@ export class PostgresTelemetryStore implements TelemetryStore {
    * Motor ingest's minutes, written over what was there (`motor-ingest.service.ts`): a
    * minute's first write is a partial and the next pass completes it.
    */
-  async upsertMinutes(m: Queryable, tuples: string[], values: unknown[]): Promise<void> {
+  async upsertMinutes(m: Queryable, rows: NewReading[]): Promise<void> {
+    if (!rows.length) return;
     await m.query(
       `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-       VALUES ${tuples.join(', ')}
+         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[],
+                              $6::timestamptz[], $7::timestamptz[], $8::text[])
        ON CONFLICT ("imei", "signal", "source_timestamp") DO UPDATE
          SET "value" = EXCLUDED."value", "received_at" = EXCLUDED."received_at"`,
-      values,
+      columns(rows),
     );
   }
 
   /** Motor ingest's logger counters: two uploads in one minute add up, not replace (`motor-ingest.service.ts`). */
-  async addToMinutes(m: Queryable, tuples: string[], values: unknown[]): Promise<void> {
+  async addToMinutes(m: Queryable, rows: NewReading[]): Promise<void> {
+    if (!rows.length) return;
     await m.query(
       `INSERT INTO "telemetry_reading" ("tenant_id", "imei", "signal", "value", "unit", "source_timestamp", "received_at", "source")
-       VALUES ${tuples.join(', ')}
+         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[],
+                              $6::timestamptz[], $7::timestamptz[], $8::text[])
        ON CONFLICT ("imei", "signal", "source_timestamp") DO UPDATE
          SET "value" = "telemetry_reading"."value" + EXCLUDED."value", "received_at" = EXCLUDED."received_at"`,
-      values,
+      columns(rows),
     );
   }
 
@@ -683,4 +716,21 @@ export class PostgresTelemetryStore implements TelemetryStore {
       [tenantId, imei, signal, value, at],
     );
   }
+
+  async trimBefore(m: Queryable, tenantId: string, imei: string, before: Date): Promise<number> {
+    const result = await m.query(
+      `DELETE FROM "telemetry_reading" WHERE "tenant_id" = $1 AND "imei" = $2 AND "source_timestamp" < $3`,
+      [tenantId, imei, before],
+    );
+    // TypeORM hands back [rows, count] for a DELETE on Postgres.
+    return Array.isArray(result) ? Number(result[1] ?? 0) : 0;
+  }
+}
+
+/** Column arrays for `unnest`, in the insert's column order. */
+function columns(rows: NewReading[]): unknown[] {
+  return [
+    rows.map((r) => r.tenantId), rows.map((r) => r.imei), rows.map((r) => r.signal), rows.map((r) => r.value),
+    rows.map((r) => r.unit), rows.map((r) => r.at), rows.map((r) => r.receivedAt), rows.map((r) => r.source),
+  ];
 }

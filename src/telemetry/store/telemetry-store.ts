@@ -34,6 +34,18 @@ export interface TelemetrySegment {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Queryable = { query(sql: string, parameters: any[]): Promise<any> };
 
+/** One reading as a writer hands it over: every column, the tenant resolved on the server. */
+export interface NewReading {
+  tenantId: string;
+  imei: string;
+  signal: string;
+  value: number;
+  unit: string | null;
+  at: Date;
+  receivedAt: Date;
+  source: string;
+}
+
 /** A machine's bindings, as the bound reads take them. */
 export interface MachineRef {
   sourceSystem: string;
@@ -100,15 +112,29 @@ export interface TelemetryStore {
   countStored(m: Queryable, tenantId: string, imeis: string[], signals: string[], at: string[]): Promise<number>;
   twinEngineLoadTargets<T>(m: Queryable, tenantId: string, now: Date): Promise<T[]>;
 
+  /** The newest reading's time for one device, optionally of some signals or none of others, at or before `notAfter`. */
+  newestReadingAt(
+    m: Queryable, tenantId: string, imei: string, opts?: { signals?: string[]; exceptSignals?: string[]; notAfter?: Date },
+  ): Promise<Date | null>;
+
   // ------------------------------------------------- writes
+  // Three rules, as G06 has them. A device's resend: the first copy stands
+  // (`insertReadings`, `insertImported`, the twin's). A revision the writer meant: the
+  // latest value stands (`upsertMinutes`). A counter: the minute's values add up
+  // (`addToMinutes`). The last two keep the stored unit and source and move received_at.
+
+  /** Stores the readings not already held, and returns how many that was. */
+  insertReadings(m: Queryable, rows: NewReading[]): Promise<number>;
   insertImported(
     m: Queryable, tenantId: string, receivedAt: Date, source: string,
     rows: { imeis: string[]; signals: string[]; values: number[]; units: (string | null)[]; at: string[] },
   ): Promise<number>;
-  upsertMinutes(m: Queryable, tuples: string[], values: unknown[]): Promise<void>;
-  addToMinutes(m: Queryable, tuples: string[], values: unknown[]): Promise<void>;
+  upsertMinutes(m: Queryable, rows: NewReading[]): Promise<void>;
+  addToMinutes(m: Queryable, rows: NewReading[]): Promise<void>;
   insertTwinReading(
     m: Queryable, tenantId: string, imei: string, signal: string, value: number, unit: string | null, at: Date,
   ): Promise<void>;
   insertTwinLoad(m: Queryable, tenantId: string, imei: string, signal: string, value: number, at: Date): Promise<void>;
+  /** Removes one device's readings before `before`; returns how many. The demo's 'new' machines only. */
+  trimBefore(m: Queryable, tenantId: string, imei: string, before: Date): Promise<number>;
 }

@@ -1,6 +1,6 @@
 import { EntityManager } from 'typeorm';
-import { SeriesBackend, SeriesKey, SeriesRow } from '../griddb/griddb-store';
-import { BucketAggregate, MachineRef, Queryable, Reading, TelemetrySegment, TelemetryStore } from './telemetry-store';
+import { containerName, MirrorReading, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore } from '../griddb/griddb-store';
+import { BucketAggregate, MachineRef, NewReading, Queryable, Reading, TelemetrySegment, TelemetryStore } from './telemetry-store';
 
 /** A month of a series that the catalog says holds readings inside the asked window. */
 interface SeriesMonth {
@@ -34,7 +34,7 @@ export const GRIDDB_READ_METHODS = [
   'latestPerDeviceSignal', 'latestPositions', 'latestValuePerSignal', 'latestPerBoundRole', 'latestBoundSignalPerMachine',
   'firstReadingAt', 'baselineAggregates', 'influenceWindow', 'bucketsBackFrom', 'boundWindow',
   'boundSince', 'boundLateArrivals', 'deviceWindow', 'startsInHourBefore', 'anySimulated',
-  'countStored', 'twinEngineLoadTargets',
+  'countStored', 'twinEngineLoadTargets', 'newestReadingAt',
 ] as const;
 
 /**
@@ -50,7 +50,15 @@ export const GRIDDB_READ_METHODS = [
  * tenant may see before GridDB is asked anything. GridDB itself has no such policy.
  */
 export class GriddbTelemetryStore implements TelemetryStore {
-  constructor(private readonly gd: SeriesBackend, private readonly pg: TelemetryStore) {}
+  /**
+   * `writer` null: writes go to Postgres, and the mirror carries them on (the overlap).
+   * Set: they go to GridDB, and Postgres stops holding readings (D65's flip).
+   */
+  constructor(
+    private readonly gd: SeriesBackend,
+    private readonly pg: TelemetryStore,
+    private readonly writer: TelemetryWriteStore | null = null,
+  ) {}
 
   // ------------------------------------------------- KPI windows (task QCE2)
 
@@ -430,12 +438,149 @@ export class GriddbTelemetryStore implements TelemetryStore {
       .map((t) => ({ imei: t.imei, signal_key: t.signal_key, external_id: t.external_id })) as T[];
   }
 
-  // Writes stay with Postgres until QGDB4: the mirror carries them to GridDB.
-  insertImported(...a: Parameters<TelemetryStore['insertImported']>): Promise<number> { return this.pg.insertImported(...a); }
-  upsertMinutes(...a: Parameters<TelemetryStore['upsertMinutes']>): Promise<void> { return this.pg.upsertMinutes(...a); }
-  addToMinutes(...a: Parameters<TelemetryStore['addToMinutes']>): Promise<void> { return this.pg.addToMinutes(...a); }
-  insertTwinReading(...a: Parameters<TelemetryStore['insertTwinReading']>): Promise<void> { return this.pg.insertTwinReading(...a); }
-  insertTwinLoad(...a: Parameters<TelemetryStore['insertTwinLoad']>): Promise<void> { return this.pg.insertTwinLoad(...a); }
+  async newestReadingAt(
+    m: Queryable, tenantId: string, imei: string, opts: { signals?: string[]; exceptSignals?: string[]; notAfter?: Date } = {},
+  ): Promise<Date | null> {
+    const months = (await this.catalog(m, { tenants: [tenantId], imeis: [imei], signals: opts.signals, to: opts.notAfter }))
+      .filter((mo) => !opts.exceptSignals?.includes(mo.signal));
+    if (!opts.notAfter) {
+      // The catalog's last_at is the newest reading's own time.
+      return months.length ? new Date(most(months.map((mo) => mo.last_at.getTime()))) : null;
+    }
+    let newest: Date | null = null;
+    for (const list of bySeries(months).values()) {
+      const row = await this.newestIn(list, new Date(0), opts.notAfter);
+      if (row && (!newest || row.at > newest)) newest = row.at;
+    }
+    return newest;
+  }
+
+  // ------------------------------------------------- writes
+
+  async insertReadings(m: Queryable, rows: NewReading[]): Promise<number> {
+    return this.writer ? this.put(m, rows, 'first') : this.pg.insertReadings(m, rows);
+  }
+
+  async insertImported(
+    m: Queryable, tenantId: string, receivedAt: Date, source: string,
+    rows: { imeis: string[]; signals: string[]; values: number[]; units: (string | null)[]; at: string[] },
+  ): Promise<number> {
+    if (!this.writer) return this.pg.insertImported(m, tenantId, receivedAt, source, rows);
+    return this.put(m, rows.imeis.map((imei, i) => ({
+      tenantId, imei, signal: rows.signals[i], value: rows.values[i], unit: rows.units[i], at: new Date(rows.at[i]), receivedAt, source,
+    })), 'first');
+  }
+
+  async upsertMinutes(m: Queryable, rows: NewReading[]): Promise<void> {
+    if (!this.writer) return this.pg.upsertMinutes(m, rows);
+    await this.put(m, rows, 'latest');
+  }
+
+  async addToMinutes(m: Queryable, rows: NewReading[]): Promise<void> {
+    if (!this.writer) return this.pg.addToMinutes(m, rows);
+    await this.put(m, rows, 'add');
+  }
+
+  async insertTwinReading(
+    m: Queryable, tenantId: string, imei: string, signal: string, value: number, unit: string | null, at: Date,
+  ): Promise<void> {
+    if (!this.writer) return this.pg.insertTwinReading(m, tenantId, imei, signal, value, unit, at);
+    await this.put(m, [{ tenantId, imei, signal, value, unit, at, receivedAt: at, source: 'live' }], 'first');
+  }
+
+  async insertTwinLoad(m: Queryable, tenantId: string, imei: string, signal: string, value: number, at: Date): Promise<void> {
+    if (!this.writer) return this.pg.insertTwinLoad(m, tenantId, imei, signal, value, at);
+    await this.put(m, [{ tenantId, imei, signal, value, unit: '%', at, receivedAt: at, source: 'live' }], 'first');
+  }
+
+  /**
+   * Only the demo's 'new' machines are trimmed, and since 8b90917 there are none. GridDB
+   * removes whole containers, not rows before a moment, so this is refused rather than
+   * half done; the D14 expiry is how GridDB loses readings.
+   */
+  async trimBefore(m: Queryable, tenantId: string, imei: string, before: Date): Promise<number> {
+    if (!this.writer) return this.pg.trimBefore(m, tenantId, imei, before);
+    throw new Error(`trimBefore(${imei}) is not supported once readings are written to GridDB`);
+  }
+
+  /**
+   * D65's write, once Postgres no longer holds readings: what the mirror did for a queued
+   * reading, now done by the writer itself.
+   *
+   * 1. Each container's lock, in name order: the mirror's own advisory lock, so a mirror
+   *    pass still draining and a writer cannot interleave on one series, and two writers
+   *    cannot deadlock.
+   * 2. What the containers hold over the batch's range, read after the locks.
+   * 3. The rule decides each reading against that: `first` keeps what is there (a resend
+   *    is a duplicate, and is counted as one); `latest` replaces the value and the arrival
+   *    time and keeps the stored unit and source, as `DO UPDATE` did; `add` adds to it.
+   *    Within one batch the same rule applies in order, so a batch's own repeat is a
+   *    duplicate too.
+   * 4. The catalog, through `telemetry_series_note`, which refuses another account's series
+   *    from a tenant session: GridDB has no policy of its own to do it.
+   * 5. GridDB's put, committed per container.
+   *
+   * GridDB commits before the caller's Postgres transaction does. If that transaction then
+   * rolls back, GridDB keeps the readings and a retry counts them as duplicates; they are
+   * never lost (Tapas, 3 Dec, recorded in D65).
+   */
+  private async put(m: Queryable, rows: NewReading[], rule: 'first' | 'latest' | 'add'): Promise<number> {
+    if (!rows.length) return 0;
+    const writer = this.writer!;
+    const byContainer = new Map<string, NewReading[]>();
+    for (const r of rows) {
+      const name = containerName({ tenantId: r.tenantId, imei: r.imei, signal: r.signal, sourceTimestamp: r.at });
+      byContainer.set(name, [...(byContainer.get(name) ?? []), r]);
+    }
+    const names = [...byContainer.keys()].sort();
+    for (const name of names) {
+      await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${name}`]);
+    }
+    let inserted = 0;
+    const out: MirrorReading[] = [];
+    try {
+      for (const name of names) {
+        const list = byContainer.get(name)!;
+        const first = list[0];
+        const month = new Date(Date.UTC(first.at.getUTCFullYear(), first.at.getUTCMonth(), 1));
+        const lo = new Date(least(list.map((r) => r.at.getTime())));
+        const hi = new Date(most(list.map((r) => r.at.getTime())));
+        const held = new Map<number, { value: number; unit: string | null; source: string }>();
+        for (const r of await this.gd.window(key(first.tenantId, first), month, lo, hi)) held.set(r.at.getTime(), r);
+        const next = new Map<number, MirrorReading>();
+        for (const r of list) {
+          const t = r.at.getTime();
+          const before = next.get(t) ?? held.get(t);
+          if (rule === 'first' && before) continue;
+          if (rule === 'first') inserted++;
+          next.set(t, {
+            tenantId: r.tenantId, imei: r.imei, signal: r.signal, sourceTimestamp: r.at, receivedAt: r.receivedAt,
+            value: rule === 'add' && before ? before.value + r.value : r.value,
+            unit: before ? before.unit : r.unit,
+            source: before ? before.source : r.source,
+          });
+        }
+        out.push(...next.values());
+      }
+      for (const [tenant, list] of groupBy(out, (r) => r.tenantId)) {
+        await m.query(
+          `SELECT telemetry_series_note($1, $2::text[], $3::text[], $4::timestamptz[], $5::timestamptz[])`,
+          [tenant, list.map((r) => r.imei), list.map((r) => r.signal), list.map((r) => r.sourceTimestamp), list.map((r) => r.receivedAt)],
+        );
+      }
+      if (out.length) await writer.write(out);
+    } catch (err) {
+      await noteWriteFailure(m, writer, err as Error);
+      throw err;
+    }
+    // Clears a recorded failure. When there is none the row is not touched, and when
+    // another writer is clearing it this one does not wait: writers must not queue on it.
+    await m.query(
+      `WITH s AS (SELECT id FROM griddb_mirror_state WHERE id = 1 AND failing_since IS NOT NULL FOR UPDATE SKIP LOCKED)
+       UPDATE griddb_mirror_state g SET failing_since = NULL, last_error = NULL FROM s WHERE g.id = s.id`, [],
+    );
+    return inserted;
+  }
 
   // ------------------------------------------------- the two building blocks
 
@@ -528,6 +673,32 @@ type TaggedRow = SeriesRow & { imei: string; signal: string };
 
 const key = (tenantId: string, mo: { imei: string; signal: string }): SeriesKey => ({ tenantId, imei: mo.imei, signal: mo.signal });
 const unique = <V>(xs: V[]): V[] => [...new Set(xs)];
+
+function groupBy<V>(xs: V[], by: (x: V) => string): Map<string, V[]> {
+  const out = new Map<string, V[]>();
+  for (const x of xs) out.set(by(x), [...(out.get(by(x)) ?? []), x]);
+  return out;
+}
+
+/**
+ * A GridDB write failed: say so where the scheduler's alert reads it (D65: the "GridDB
+ * has stopped taking data" email moves to the write path at the flip). On a connection
+ * of its own where there is one, because the caller's transaction is about to roll back
+ * and would take the record with it. The connection is dropped too, so the next write
+ * re-resolves an address that may have moved, as the mirror does.
+ */
+async function noteWriteFailure(m: Queryable, writer: TelemetryWriteStore, err: Error): Promise<void> {
+  (writer as { reset?: () => void }).reset?.();
+  const own = (m as { connection?: Queryable }).connection ?? m;
+  // SKIP LOCKED: the row may be locked by the caller's own transaction (an earlier write in
+  // it cleared a failure), and waiting for that from another connection never ends. A
+  // failure not recorded this time is recorded by the next one.
+  await own.query(
+    `WITH s AS (SELECT id FROM griddb_mirror_state WHERE id = 1 FOR UPDATE SKIP LOCKED)
+     UPDATE griddb_mirror_state g SET failing_since = COALESCE(g.failing_since, now()), last_error = $1 FROM s WHERE g.id = s.id`,
+    [`write: ${err.message ?? String(err)}`.slice(0, 1000)],
+  ).catch(() => undefined);
+}
 // Not Math.min(...xs): an import chunk can be long enough to overflow the call stack.
 const least = (xs: number[]) => xs.reduce((a, x) => (x < a ? x : a), Infinity);
 const most = (xs: number[]) => xs.reduce((a, x) => (x > a ? x : a), -Infinity);

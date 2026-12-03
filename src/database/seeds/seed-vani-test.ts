@@ -10,6 +10,7 @@ import { CopyOnGrantService } from '../../client-catalog/services/copy-on-grant.
 import { Severity } from '../../common/severity';
 import { PasswordService } from '../../identity/services/password.service';
 import { runTenantSpanning } from '../../scope/tenant-session';
+import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 import { ProvisioningService } from '../../tenancy/services/provisioning.service';
 import { dataSourceOptions } from '../data-source';
 
@@ -303,12 +304,10 @@ export async function seedVaniTest(
     await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
   }
   for (const r of readings) {
-    await runTenantSpanning(ds, 'seed:vani-test telemetry', (m) => m.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-         SELECT $1, $2, $3, v, $4, ts, ts, 'simulated'
-           FROM unnest($5::timestamptz[], $6::double precision[]) AS r(ts, v)`,
-      [VANI_TEST_TENANT, VANI_TEST_IMEI, r.signal, r.unit, r.times.map((t) => t.toISOString()), r.values],
-    ));
+    await runTenantSpanning(ds, 'seed:vani-test telemetry', (m) => telemetry.insertReadings(m, r.times.map((t, i) => ({
+      tenantId: VANI_TEST_TENANT, imei: VANI_TEST_IMEI, signal: r.signal, value: r.values[i], unit: r.unit,
+      at: t, receivedAt: t, source: 'simulated',
+    }))));
   }
 
   const tenantAdmin: RequestScope = { tenantId: VANI_TEST_TENANT, userId: SEEDER, roles: ['super admin'], isPlatformRole: false };
