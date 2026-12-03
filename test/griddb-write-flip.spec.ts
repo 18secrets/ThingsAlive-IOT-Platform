@@ -213,6 +213,13 @@ describeDb('griddb write flip', () => {
       expect(await withTenantId(app, ACME, (m) => telemetry.insertReadings(m, [reading({ at: at(1) })]))).toBe(1);
     });
 
+    it('the function that lifts the policy cannot be called past the check', async () => {
+      await expect(withTenantId(app, ACME, (m) => m.query(
+        `SELECT telemetry_series_note_write($1, ARRAY['X'], ARRAY['x'], ARRAY[now()], ARRAY[now()])`, [GLOBEX])))
+        .rejects.toThrow(/permission denied/);
+      expect(Number((await owner.query(`SELECT count(*) AS n FROM telemetry_series_month`))[0].n)).toBe(0);
+    });
+
     it('leaves the session as it found it: no row policy is lifted after the write', async () => {
       await withTenantId(app, ACME, async (m) => {
         await telemetry.insertReadings(m, [reading({ at: at(1) })]);
