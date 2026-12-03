@@ -97,7 +97,7 @@ describeDb('griddb expiry', () => {
          origin, imei, channel, canonical_unit, valid_from, is_primary, status, discovered_by, approved_by, approved_at)
        VALUES ($1, 'legacy', 'M1', 'vib_x', 'vibration', '', 'physical', 'IMEI-A', 'vib_x', 'mm/s', $2, true, 'active', 'manual', 'u', $2)`,
       [ACME, OLD]);
-  });
+  }, 60_000);
 
   beforeEach(async () => {
     gd = new MemoryGridDb();

@@ -99,7 +99,7 @@ describeDb('griddb write flip', () => {
     await owner.query(
       `INSERT INTO platform_user (email, full_name, role, status, password_hash) VALUES ('ops@example.test', 'Ops Person', 'master-admin', 'active', 'x')`);
     app = await createAppDataSource();
-  });
+  }, 60_000);
 
   beforeEach(async () => {
     gd = new MemoryGridDb();

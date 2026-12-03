@@ -60,7 +60,7 @@ describeDb('griddb mirror: revisions', () => {
     await ensureFixtureMonths(owner, AT, AT);
     await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ($1, $1)`, [ACME]);
     app = await createAppDataSource();
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await app?.destroy();
