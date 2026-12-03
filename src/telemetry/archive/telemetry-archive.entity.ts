@@ -37,4 +37,8 @@ export class TelemetryArchive {
 
   @Column({ name: 'verify_error', type: 'text', nullable: true })
   verifyError: string | null;
+
+  /** Which store the rows were read from (D65): one store's archive never proves the other's drop. */
+  @Column({ type: 'text', default: 'postgres' })
+  store: 'postgres' | 'griddb';
 }
