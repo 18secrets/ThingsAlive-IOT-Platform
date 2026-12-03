@@ -303,8 +303,9 @@ describeDb('griddb read store', () => {
     });
 
     it('does not compare a method GridDB passes to Postgres', async () => {
+      // Every read is GridDB's now (QGDB3-read, second half); the writes are what passes.
       const cmp = new ComparingTelemetryStore(pg, griddb, GRIDDB_READ_METHODS, LATER);
-      await asTenant(ACME, (m) => cmp.asStore().latestPerDeviceSignal(m, ACME, IMEIS, at(-60)));
+      await runTenantSpanning(app, 'test twin write', (m) => cmp.asStore().insertTwinReading(m, ACME, 'IMEI-W', 'vib_x', 1, null, at(10_000)));
       expect(cmp.tally.size).toBe(0);
     });
   });

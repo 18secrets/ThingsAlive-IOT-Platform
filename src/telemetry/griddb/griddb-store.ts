@@ -113,6 +113,13 @@ export interface SeriesBackend {
   window(key: SeriesKey, month: Date, from: Date, to: Date): Promise<SeriesRow[]>;
   /** The newest row with `notBefore <= at <= notAfter` in that month's container, or null. */
   newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date): Promise<SeriesRow | null>;
+  /**
+   * Rows with `after < receivedAt <= upTo` in that month's container, oldest first. G06's
+   * late arrivals are found by when a reading reached 2.0, not when it was taken.
+   * Optional: without it the read store reads the month and filters, which is correct
+   * and slower, so a stand-in that only knows windows still answers.
+   */
+  arrivals?(key: SeriesKey, month: Date, after: Date, upTo: Date): Promise<SeriesRow[]>;
 }
 
 /** The history back-fill writes like the mirror and then checks what GridDB holds. */
@@ -185,6 +192,12 @@ export class GridDbTelemetryStore implements BackfillStore, SeriesBackend {
       `select * where source_timestamp >= TO_TIMESTAMP_MS(${notBefore.getTime()})`
       + ` and source_timestamp <= TO_TIMESTAMP_MS(${notAfter.getTime()}) order by source_timestamp desc limit 1`);
     return row ?? null;
+  }
+
+  async arrivals(key: SeriesKey, month: Date, after: Date, upTo: Date): Promise<SeriesRow[]> {
+    return this.select(key, month,
+      `select * where received_at > TO_TIMESTAMP_MS(${after.getTime()})`
+      + ` and received_at <= TO_TIMESTAMP_MS(${upTo.getTime()}) order by source_timestamp asc`);
   }
 
   async count(key: SeriesKey, month: Date, before: Date): Promise<number> {

@@ -20,8 +20,9 @@ export const SETTLE_MS = 2 * 60_000;
 
 /**
  * Where each compared method takes its window: argument indexes, counting the session as
- * 0. `latestPerSignal` has no window; it is compared only when Postgres's newest answer
- * is itself settled.
+ * 0. A method missing here has no upper bound (`latestPerSignal`, `boundSince`, ...);
+ * it is compared only when Postgres's answer is itself settled, holding no moment
+ * inside the last SETTLE_MS.
  */
 const WINDOW_ARGS: Record<string, { from?: number; to: number }> = {
   read: { from: 4, to: 5 },
@@ -30,6 +31,18 @@ const WINDOW_ARGS: Record<string, { from?: number; to: number }> = {
   readBucketedSegments: { from: 4, to: 5 },
   readSegmentRows: { from: 3, to: 4 },
   latestPerSignalInSegments: { to: 3 },
+  latestPositions: { from: 3, to: 4 },
+  latestPerBoundRole: { to: 3 },
+  baselineAggregates: { from: 3, to: 4 },
+  influenceWindow: { from: 4, to: 5 },
+  bucketsBackFrom: { from: 4, to: 5 },
+  boundWindow: { from: 3, to: 4 },
+  // By arrival time, which is what the mirror lags by.
+  boundLateArrivals: { from: 3, to: 4 },
+  deviceWindow: { from: 3, to: 4 },
+  anySimulated: { from: 2, to: 3 },
+  // A live question about the last two minutes: asked again, of both, as of the horizon.
+  twinEngineLoadTargets: { to: 2 },
 };
 
 /** GridDB is given this long to answer before the comparison counts it as failed. */
@@ -82,7 +95,9 @@ export class ComparingTelemetryStore {
     this.tally.set(method, t);
     const horizon = new Date(this.now().getTime() - SETTLE_MS);
     const settled = settle(method, args, horizon);
-    if (!settled || (method === 'latestPerSignal' && [...(answered as Map<string, Date>).values()].some((d) => d > horizon))) {
+    // countStored answers a number; the moments it is about are the keys it was asked.
+    const about = method === 'countStored' ? (args[4] as string[]).map((t) => new Date(t)) : answered;
+    if (!settled || (!WINDOW_ARGS[method] && holdsAfter(about, horizon))) {
       t.unsettled++;
       return;
     }
@@ -102,7 +117,7 @@ export class ComparingTelemetryStore {
       if (t.failed <= LOGGED_PER_METHOD) this.logger.warn(`${method} ${describe(args)}: GridDB failed: ${(err as Error).message}`);
       return;
     }
-    const difference = firstDifference(canonical(want), canonical(got));
+    const difference = firstDifference(canonical(trimTiedEdge(method, settled, want)), canonical(trimTiedEdge(method, settled, got)));
     if (difference === null) { t.same++; return; }
     t.differ++;
     if (t.differ <= LOGGED_PER_METHOD) this.logger.warn(`${method} ${describe(args)}: differs at ${difference}`);
@@ -128,6 +143,37 @@ function settle(method: string, args: unknown[], horizon: Date): unknown[] | nul
   const out = [...args];
   out[w.to] = horizon;
   return out;
+}
+
+/** The capped reads: which argument is the cap, and which column the rows are ordered by. */
+const CAPPED: Record<string, { cap: number; by: string }> = {
+  influenceWindow: { cap: 6, by: 'source_timestamp' },
+  boundWindow: { cap: 5, by: 'source_timestamp' },
+  boundSince: { cap: 4, by: 'source_timestamp' },
+};
+
+/**
+ * A capped read that filled its cap, without the rows sharing the last row's moment.
+ * Several signals of one logger share an instant, and a LIMIT that falls among them may
+ * keep any of them: Postgres promises no order there, so neither store's choice is wrong
+ * and comparing it would count a difference in the data that is not one. Everything
+ * before that moment is still compared, and so is the length.
+ */
+export function trimTiedEdge(method: string, args: unknown[], answer: unknown): unknown {
+  const c = CAPPED[method];
+  if (!c || !Array.isArray(answer) || answer.length === 0 || answer.length < (args[c.cap] as number)) return answer;
+  const edge = new Date(answer[answer.length - 1][c.by]).getTime();
+  const kept = answer.filter((r) => new Date(r[c.by]).getTime() !== edge);
+  return { rows: kept, length: answer.length };
+}
+
+/** Whether an answer names any moment after `horizon`, anywhere inside it. */
+function holdsAfter(v: unknown, horizon: Date): boolean {
+  if (v instanceof Date) return v > horizon;
+  if (v instanceof Map) return [...v.values()].some((x) => holdsAfter(x, horizon));
+  if (Array.isArray(v)) return v.some((x) => holdsAfter(x, horizon));
+  if (v && typeof v === 'object') return Object.values(v).some((x) => holdsAfter(x, horizon));
+  return false;
 }
 
 /** The arguments that say which read it was; the session itself is left out. */
