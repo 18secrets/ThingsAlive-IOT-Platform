@@ -24,15 +24,14 @@ interface Binding {
 }
 
 /**
- * The methods this store answers from GridDB: every read but `latestPerDeviceSignal`.
- * The rest of the port, the writes included, is passed to the Postgres store it was
- * built with. The comparing store checks only these, so a difference it logs is
+ * The methods this store answers from GridDB: every read. The writes are passed to the
+ * Postgres store it was built with, and the mirror carries them on. The comparing store checks only these, so a difference it logs is
  * GridDB's, never a pass-through's.
  */
 export const GRIDDB_READ_METHODS = [
   'read', 'latestPerSignal', 'readBucketed', 'readSegments',
   'latestPerSignalInSegments', 'readBucketedSegments', 'readSegmentRows',
-  'latestPositions', 'latestValuePerSignal', 'latestPerBoundRole', 'latestBoundSignalPerMachine',
+  'latestPerDeviceSignal', 'latestPositions', 'latestValuePerSignal', 'latestPerBoundRole', 'latestBoundSignalPerMachine',
   'firstReadingAt', 'baselineAggregates', 'influenceWindow', 'bucketsBackFrom', 'boundWindow',
   'boundSince', 'boundLateArrivals', 'deviceWindow', 'startsInHourBefore', 'anySimulated',
   'countStored', 'twinEngineLoadTargets',
@@ -143,12 +142,17 @@ export class GriddbTelemetryStore implements TelemetryStore {
 
   // ------------------------------------------------- newest values
 
-  /**
-   * Still Postgres's. `test/griddb-read-store.spec.ts` holds this method up as the one a
-   * comparison must leave alone, so moving it is that spec's owner's call, not this
-   * change's.
-   */
-  latestPerDeviceSignal<T>(...a: Parameters<TelemetryStore['latestPerDeviceSignal']>): Promise<T[]> { return this.pg.latestPerDeviceSignal<T>(...a); }
+  async latestPerDeviceSignal<T>(m: Queryable, tenantId: string, imeis: string[], since: Date): Promise<T[]> {
+    if (!imeis.length) return [];
+    const out: { imei: string; signal: string; unit: string | null; value: number; at: Date }[] = [];
+    for (const list of bySeries(await this.catalog(m, { tenants: [tenantId], imeis, from: after(since) })).values()) {
+      // The catalog's newest last_at is the series' newest reading: read for that instant.
+      const newest = list.reduce((a, mo) => (mo.last_at > a.last_at ? mo : a));
+      const row = (await this.newestIn([newest], newest.last_at, newest.last_at)) ?? (await this.newestIn(list, after(since), newest.last_at));
+      if (row && row.at > since) out.push({ imei: newest.imei, signal: newest.signal, unit: row.unit, value: row.value, at: row.at });
+    }
+    return out.sort(byImeiSignal) as T[];
+  }
 
   async latestPositions<T>(m: Queryable, tenantId: string, imeis: string[], since: Date, until: Date): Promise<T[]> {
     if (!imeis.length) return [];

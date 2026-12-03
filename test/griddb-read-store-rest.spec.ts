@@ -174,6 +174,11 @@ describeDb('griddb read store, the rest of the reads', () => {
     ['nothing inside', at(500), at(600)],
   ];
 
+  it.each([at(-1000), at(-60), at(170), at(176), at(177), at(500)])('latestPerDeviceSignal since %s', async (since) => {
+    const [want, got] = await both(ACME, (s, m) => s.latestPerDeviceSignal(m, ACME, ['IMEI-A', 'IMEI-B', 'IMEI-C'], since));
+    expectSame(want, got);
+  });
+
   describe.each(windows)('a window %s', (_, from, to) => {
     it('latestPositions', async () => {
       const [want, got] = await both(ACME, (s, m) => s.latestPositions(m, ACME, ['IMEI-A', 'IMEI-B'], from, to));
@@ -327,6 +332,7 @@ describeDb('griddb read store, the rest of the reads', () => {
       (s, m) => s.boundWindow(m, ACME, M1, at(-60), at(60), 10_000),
       (s, m) => s.deviceWindow(m, ACME, 'IMEI-A', at(-60), at(60)),
       (s, m) => s.latestValuePerSignal(m, ACME, IMEIS, SIGNALS),
+      (s, m) => s.latestPerDeviceSignal(m, ACME, IMEIS, at(-1000)),
       (s, m) => s.latestPositions(m, ACME, IMEIS, at(-60), at(60)),
       (s, m) => s.influenceWindow(m, ACME, IMEIS, SIGNALS, at(-60), at(60), 100),
       (s, m) => s.anySimulated(m, [ACME], at(-1000), at(1000)),
