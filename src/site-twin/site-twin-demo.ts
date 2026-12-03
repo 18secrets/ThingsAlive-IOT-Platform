@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { RequestScope } from '../auth/types/request-scope';
 import { LayoutInput, SiteTwinService } from './site-twin.service';
+import { withTenantId } from '../scope/tenant-session';
 import { telemetry } from '../telemetry/store/telemetry-store.factory';
 
 const store = telemetry;
@@ -153,7 +154,11 @@ export async function onboardTwinDemoMachines(ds: DataSource, tenantId: string, 
                AND b.status = 'active' AND b.is_primary)`,
         [tenantId, m.source_system, m.external_id, r.measurement_role, imei, r.canonical_unit, now, DEMO_USER],
       );
-      await store.insertTwinReading(ds, tenantId, imei, r.measurement_role, workingValue(r.measurement_role, minute, i), r.canonical_unit, now);
+      // In the account's own session, not on the bare pool: with readings in GridDB the
+      // write takes container locks that last only as long as its transaction, and the
+      // catalog accepts a series only from a session that is that account's (D65).
+      await withTenantId(ds, tenantId, (q) =>
+        store.insertTwinReading(q, tenantId, imei, r.measurement_role, workingValue(r.measurement_role, minute, i), r.canonical_unit, now));
     }
   }
 }
@@ -177,7 +182,8 @@ async function writeEngineLoad(ds: DataSource, tenantId: string, now: Date): Pro
     // stops all at once. 20% is duty-cycle's working threshold.
     const working = (minute + i * 3) % 10 < 7;
     const load = working ? 55 + ((minute * 7 + i * 13) % 20) : 8 + ((minute + i) % 6);
-    await store.insertTwinLoad(ds, tenantId, b.imei, b.signal_key, load, now);
+    // Its own session, for the reason given in onboardTwinDemoMachines.
+    await withTenantId(ds, tenantId, (q) => store.insertTwinLoad(q, tenantId, b.imei, b.signal_key, load, now));
   }
 
 }

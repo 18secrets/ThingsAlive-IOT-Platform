@@ -1025,6 +1025,14 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   caller is tenant-spanning. Only then are the containers dropped, before that transaction
   commits. Archives now carry `store`, and `drop_archived_telemetry_partition` accepts only
   Postgres's: a GridDB archive is not proof that a Postgres partition was exported.
+- **demo-stream on GridDB, 2026-12-03.** The last writer of `telemetry_reading`: its image
+  gains the GridDB client and the service gets the same `TELEMETRY_STORE_*` as the API and
+  scheduler, after which the mirror is switched off (`GRIDDB_MIRROR_ENABLED=false`); Tapas
+  asked that readings depend on Postgres for nothing beyond the catalog, the container
+  locks and the health record, and that everything else stay in Postgres as above. On the
+  way, `telemetry_series_note` was found to let a fresh connection with no account set
+  write any account's series (a NULL comparison, not a false one); `1767400000000` makes
+  that a refusal, and the site-twin demo now writes in the account's own session.
 - **The trigger cannot fill the disk.** It enqueues only while the mirror's heartbeat is
   under ten minutes old. A stopped mirror means a gap in GridDB, logged and back-filled,
   never an unbounded queue (28 Nov's full disk is the failure being avoided).
