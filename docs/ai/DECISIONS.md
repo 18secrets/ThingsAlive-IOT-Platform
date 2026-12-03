@@ -931,6 +931,15 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   clean shift impossible. Two devices' readings of one signal at one instant are in no
   promised order in either store, so a bucket's `first`/`last` between them can differ
   without either being wrong.
+  **2026-12-03: every read but one is GridDB's.** The bound reads (the SQL that joined
+  `signal_binding_version`) read the bindings from Postgres through the caller's session,
+  then the readings from GridDB, and join in Node within the same window. Late arrivals
+  are found by `received_at` in the container, pruned by the catalog's
+  `last_received_at`. The newest-value and first-reading reads answer from the catalog's
+  `last_at`/`first_at` where they can. `latestPerDeviceSignal` alone still reads Postgres:
+  the read store's spec names it as the method compare mode must leave alone. A capped
+  read that fills its cap is compared without the rows tied at its last instant; a LIMIT
+  among readings that share a moment keeps any of them, in either store.
 - **History, 2026-12-02: copied beside the queue, not through it.** What Postgres held
   before the mirror started is copied by `griddb_backfill`, one row per month, requested
   by the owner with `griddb_backfill_request(from, to)`. Through the queue it would take
