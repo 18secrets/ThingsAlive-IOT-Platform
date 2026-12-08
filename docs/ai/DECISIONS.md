@@ -1061,6 +1061,18 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   GridDB and its client is x86_64-only; the real-GridDB specs still run when `GRIDDB_HOST`
   is set. What that does not prove is GridDB's own behaviour under load, which was never
   measured (see "Proceeding without the rest of the gate").
+- **Amended 2026-12-08 by Tapas: the leftovers.** Expiry runs on Dev with D64's 60 days
+  (`TELEMETRY_HOT_DAYS=60`). Its archives go to the Utho class-model bucket, not a bucket
+  of their own as D14.3 intends, under `ARCHIVE_S3_KEY_PREFIX=ta2-archive`; the archive log
+  still records `tenants/<id>/telemetry/…`, and only where that tree sits in the bucket
+  moves. Per-tenant read credentials on that prefix are not configured, so D14.3's
+  "a tenant can fetch its own archive" is not true on Dev yet. CI's "Real GridDB" job runs
+  `test/griddb-real.spec.ts` against GridDB 5.6.0, including a contract that the in-memory
+  stand-in answers every store read as the real one does. Speed is measured where it
+  runs: `GET /platform/telemetry-timings` (Things Alive only) and one log line from the
+  scheduler 90 s after each start, timing the store's main reads against the device
+  with the most series this month. Volume backups for `griddb-volume` are a Railway
+  dashboard setting, not code, and are Tapas's to switch on.
 
 ## Open, and blocking something
 

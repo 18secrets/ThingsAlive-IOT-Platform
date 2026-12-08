@@ -1,7 +1,10 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { GriddbHealthService } from './griddb-health.service';
+import { GriddbTimingService } from './griddb-timing.service';
 
 export const DEFAULT_TICK_SECONDS = 60;
+/** Long enough after start for the pools to be warm and the first health pass done. */
+export const TIMING_DELAY_MS = 90_000;
 
 /**
  * Runs the GridDB health check, off unless GRIDDB_HEALTH_ENABLED=true: a job that starts
@@ -15,7 +18,7 @@ export class GriddbHealthScheduler implements OnModuleInit, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
 
-  constructor(private readonly health: GriddbHealthService) {}
+  constructor(private readonly health: GriddbHealthService, private readonly timing: GriddbTimingService) {}
 
   onModuleInit(): void {
     if (`${process.env.GRIDDB_HEALTH_ENABLED ?? ''}`.toLowerCase() !== 'true') {
@@ -31,6 +34,9 @@ export class GriddbHealthScheduler implements OnModuleInit, OnModuleDestroy {
     this.timer = setInterval(() => void this.tick(), seconds * 1000);
     this.timer.unref?.();
     this.logger.log(`GridDB health check every ${seconds}s.`);
+    // Once per start, one log line of read timings: the scheduler's logs can be read
+    // without a platform login, which is what D65's unmeasured bet needs. Reads only.
+    setTimeout(() => void this.timing.log(), TIMING_DELAY_MS).unref?.();
   }
 
   onModuleDestroy(): void {

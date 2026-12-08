@@ -125,6 +125,75 @@ jobs:
       - run: npm run verify:migrations
       - run: npm test
 
+  # The real GridDB the store writes to on Railway, not the in-memory one every other spec
+  # uses (D65). test/griddb-real.spec.ts proves the store's reads and writes against it and
+  # that the stand-in answers the same; without this job that spec skips everywhere and a
+  # client or server change would reach Railway untested. Host networking because GridDB
+  # tells the client its own address after the first contact, and a bridged container's
+  # address is not the runner's localhost. Same image, client and binding versions as the
+  # Dockerfile, so a pass here is a pass in the image.
+  griddb:
+    name: Real GridDB
+    runs-on: ubuntu-latest
+    needs: guards
+    env:
+      NODE_ENV: test
+      GRIDDB_HOST: 127.0.0.1
+      GRIDDB_PORT: '10001'
+      GRIDDB_CLUSTER_NAME: ciGridDB
+      GRIDDB_USERNAME: admin
+      GRIDDB_PASSWORD: admin # scan-allow: throwaway password of the CI-only GridDB container
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Start GridDB 5.6.0
+        run: |
+          docker run -d --name griddb --network host \
+            -e GRIDDB_CLUSTER_NAME="$GRIDDB_CLUSTER_NAME" -e GRIDDB_PASSWORD="$GRIDDB_PASSWORD" -e NOTIFICATION_MEMBER=1 \
+            griddb/griddb:5.6.0-jammy
+
+      # The checksum is the Dockerfile's GRIDDB_C_CLIENT_SHA256: one pinned client, checked the same way.
+      - name: Install the GridDB C client
+        run: |
+          curl -fsSL -o /tmp/griddb-c-client.deb https://github.com/griddb/c_client/releases/download/v5.6.0/griddb-c-client_5.6.0_amd64.deb
+          echo "19c2d864d38502b5d77d276602777a4b29c99069517c35770b1598129926645a  /tmp/griddb-c-client.deb" | sha256sum -c -
+          sudo apt-get install -y --no-install-recommends /tmp/griddb-c-client.deb
+
+      - run: npm ci --no-audit --no-fund
+      # Approved by name in D65 and kept out of package.json, as the Dockerfile does.
+      - run: npm install --no-save --ignore-scripts --no-audit --no-fund griddb-node-api@0.8.6
+
+      # A real request, not an open port: GridDB listens before the cluster has formed, and
+      # a request before then fails in a way the specs would report as theirs.
+      - name: Wait for GridDB to answer
+        run: |
+          node -e "
+            const gs = require('griddb-node-api');
+            const e = process.env;
+            const once = () => gs.StoreFactory.getInstance().getStore({
+              notificationMember: e.GRIDDB_HOST + ':' + e.GRIDDB_PORT, clusterName: e.GRIDDB_CLUSTER_NAME,
+              username: e.GRIDDB_USERNAME, password: e.GRIDDB_PASSWORD,
+            }).getContainer('tr_ci_probe');
+            (async () => {
+              for (let i = 0; i < 60; i += 1) {
+                try { await once(); console.log('GridDB answered after ' + i * 2 + 's'); return; }
+                catch (err) { await new Promise((r) => setTimeout(r, 2000)); }
+              }
+              console.error('GridDB never answered'); process.exit(1);
+            })();
+          "
+
+      - name: Real-GridDB specs
+        run: npx jest --runInBand test/griddb-real.spec.ts
+
+      - name: GridDB logs on failure
+        if: failure()
+        run: docker logs griddb 2>&1 | tail -80
+
   # The console lives in the same repository as the API it calls, so a contract that
   # breaks in one commit fails in one pipeline. It does not depend on `verify`: a build
   # failure in the console should surface beside a backend failure, not behind it.

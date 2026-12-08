@@ -1,4 +1,5 @@
 import { containerName, GridDbTelemetryStore, gridDbConfigFromEnv, MirrorReading } from '../src/telemetry/griddb/griddb-store';
+import { MemoryGridDb } from './support/memory-griddb';
 
 /**
  * The GridDB client's own contract: how a series is named, and what a real GridDB does
@@ -16,9 +17,9 @@ describe('griddb container names', () => {
 });
 
 /**
- * The real store against a real GridDB. CI has none and skips this; run it with
- * GRIDDB_HOST/GRIDDB_CLUSTER_NAME/GRIDDB_USERNAME/GRIDDB_PASSWORD set on an x86_64 host
- * (or under emulation) with griddb-node-api installed.
+ * The real store against a real GridDB. Skipped without GRIDDB_HOST/GRIDDB_CLUSTER_NAME/
+ * GRIDDB_USERNAME/GRIDDB_PASSWORD and griddb-node-api on an x86_64 host; CI's "Real GridDB"
+ * job provides both.
  */
 const describeGridDb: jest.Describe = gridDbConfigFromEnv() ? describe : describe.skip;
 describeGridDb('griddb store (real GridDB)', () => {
@@ -43,5 +44,90 @@ describeGridDb('griddb store (real GridDB)', () => {
     const batch = (v: number) => Array.from({ length: 50 }, (_, i) => ({ ...base, value: v, sourceTimestamp: new Date(at.getTime() + i * 30_000) }));
     const results = await Promise.allSettled([store.write(batch(1)), store.write(batch(2))]);
     expect(results.every((x) => x.status === 'fulfilled')).toBe(true);
+  });
+});
+
+/**
+ * The contract every other spec leans on: the in-memory GridDB answers the store's reads
+ * exactly as the real one does. Same writes to both, then every read the store uses —
+ * window edges, newest, late arrivals, the expiry's count and drop — compared field by
+ * field. CI runs this against a GridDB container (the "Real GridDB" job); if the stand-in
+ * drifts from GridDB, the specs that use it stop proving anything, and this says so.
+ */
+describeGridDb('the in-memory GridDB answers as the real one does', () => {
+  // A fresh account per run: the container survives the run, and a rerun must not read it.
+  const tenantId = `contract${Date.now()}`;
+  const key = { tenantId, imei: 'IMEI-C', signal: 'vib_x' };
+  const dec = new Date(Date.UTC(2026, 11, 1));
+  const nov = new Date(Date.UTC(2026, 10, 1));
+  const t = (minutes: number) => new Date(dec.getTime() + minutes * 60_000);
+  const arrived = (minutes: number) => new Date(dec.getTime() + 600 * 60_000 + minutes * 60_000);
+  const row = (at: Date, value: number, arrivedAt: Date, unit: string | null = 'mm/s', source = 'live'): MirrorReading => ({
+    ...key, value, unit, sourceTimestamp: at, receivedAt: arrivedAt, source,
+  });
+  const writes: MirrorReading[][] = [
+    [row(t(0), 1, arrived(0)), row(t(1), 2, arrived(1)), row(t(2), 3, arrived(2), null), row(t(10), 4, arrived(3), 'mm/s', 'replayed')],
+    // A revision of t(1), and a reading in the month before, in another container.
+    [row(t(1), 20, arrived(9)), row(new Date(nov.getTime() + 5 * 60_000), 7, arrived(4))],
+  ];
+  const shape = (r: { at: Date; value: number; unit: string | null; receivedAt: Date; source: string } | null | undefined) =>
+    r ? { at: r.at.toISOString(), value: r.value, unit: r.unit, receivedAt: r.receivedAt.toISOString(), source: r.source } : null;
+
+  let real: GridDbTelemetryStore;
+  let memory: MemoryGridDb;
+
+  beforeAll(async () => {
+    real = new GridDbTelemetryStore(gridDbConfigFromEnv()!);
+    memory = new MemoryGridDb();
+    for (const batch of writes) {
+      await real.write(batch);
+      await memory.write(batch);
+    }
+  }, 60_000);
+
+  it.each([
+    ['the whole month', t(-60), t(60 * 24)],
+    ['both edges inclusive', t(1), t(2)],
+    ['an empty window', t(3), t(9)],
+  ])('window: %s', async (_name, from, to) => {
+    const [a, b] = await Promise.all([real.window(key, dec, from, to), memory.window(key, dec, from, to)]);
+    expect(a.map(shape)).toEqual(b.map(shape));
+  });
+
+  it('window: the revision replaced the first copy, value and arrival both', async () => {
+    const [a] = await real.window(key, dec, t(1), t(1));
+    expect(shape(a)).toEqual(shape({ at: t(1), value: 20, unit: 'mm/s', receivedAt: arrived(9), source: 'live' }));
+  });
+
+  it.each([
+    ['inside', t(0), t(5)],
+    ['nothing before the floor', t(11), t(20)],
+    ['the ceiling is inclusive', t(0), t(10)],
+  ])('newest: %s', async (_name, lo, hi) => {
+    const [a, b] = await Promise.all([real.newest(key, dec, lo, hi), memory.newest(key, dec, lo, hi)]);
+    expect(shape(a)).toEqual(shape(b));
+  });
+
+  it('arrivals: by when a reading reached 2.0, the lower edge exclusive', async () => {
+    const a = await real.arrivals(key, dec, arrived(1), arrived(9));
+    const expected = (await memory.window(key, dec, t(-60), t(60 * 24)))
+      .filter((r) => r.receivedAt > arrived(1) && r.receivedAt <= arrived(9));
+    expect(a.map(shape)).toEqual(expected.map(shape));
+    expect(a.length).toBe(3);
+  });
+
+  it('count: what the expiry proves an archive against, the upper edge exclusive', async () => {
+    expect(await real.count(key, dec, t(10))).toBe(3);
+    expect(await real.count(key, dec, t(11))).toBe(4);
+    expect(await real.count(key, nov, dec)).toBe(1);
+    expect(await real.count({ ...key, signal: 'never_written' }, dec, t(11))).toBe(0);
+  });
+
+  it('drop: removes that month only, and a second drop is nothing', async () => {
+    await real.drop(key, nov);
+    await real.drop(key, nov);
+    expect(await real.count(key, nov, dec)).toBe(0);
+    expect(await real.count(key, dec, t(11))).toBe(4);
+    expect(await real.window(key, nov, nov, dec)).toEqual([]);
   });
 });
