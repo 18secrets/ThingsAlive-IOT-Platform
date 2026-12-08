@@ -23,13 +23,17 @@ export interface ArchiveStorageConfig {
   accessKeyId: string;
   secretAccessKey: string;
   region: string;
+  /** A folder in the bucket that every archive key sits under; empty for the bucket's root. */
+  keyPrefix: string;
 }
 
 /**
- * Its own bucket and credentials, not the class-visual ones: archives are the tenant
- * data that leaves the database, and per-tenant read credentials scoped to each
- * `tenants/<id>/` prefix (D14.3) are configured on this bucket — something a bucket
- * that also serves public images cannot be. Half a configuration is none.
+ * Its own credentials, and ideally its own bucket: archives are the tenant data that
+ * leaves the database, and per-tenant read credentials scoped to each `tenants/<id>/`
+ * prefix (D14.3) are meant to be configured on it. Dev shares the class-model bucket
+ * (Tapas, 8 Dec), so ARCHIVE_S3_KEY_PREFIX keeps the archives in a folder of their own
+ * there. Half a configuration is none, and a prefix that could escape its folder is
+ * refused rather than cleaned up.
  */
 export function archiveConfigFrom(env: Record<string, string | undefined>): ArchiveStorageConfig | null {
   const endpoint = env.ARCHIVE_S3_ENDPOINT?.trim();
@@ -37,7 +41,11 @@ export function archiveConfigFrom(env: Record<string, string | undefined>): Arch
   const accessKeyId = env.ARCHIVE_S3_ACCESS_KEY_ID?.trim();
   const secretAccessKey = env.ARCHIVE_S3_SECRET_ACCESS_KEY?.trim();
   if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) return null;
-  return { endpoint, bucket, accessKeyId, secretAccessKey, region: env.ARCHIVE_S3_REGION?.trim() || 'auto' };
+  const keyPrefix = env.ARCHIVE_S3_KEY_PREFIX?.trim() ?? '';
+  if (keyPrefix && !/^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/.test(keyPrefix)) {
+    throw new Error(`ARCHIVE_S3_KEY_PREFIX="${keyPrefix}" must be folder names joined by "/", with no leading or trailing "/" or "..".`);
+  }
+  return { endpoint, bucket, accessKeyId, secretAccessKey, region: env.ARCHIVE_S3_REGION?.trim() || 'auto', keyPrefix };
 }
 
 export class S3ArchiveStorage implements ArchiveStorage {
@@ -51,15 +59,24 @@ export class S3ArchiveStorage implements ArchiveStorage {
     });
   }
 
+  /**
+   * Where `key` sits in the bucket. The archive log records `key` itself, which the
+   * database requires to start `tenants/<id>/telemetry/`; the prefix is where this
+   * bucket keeps that tree, not part of the archive's name.
+   */
+  objectPath(key: string): string {
+    return this.config.keyPrefix ? `${this.config.keyPrefix}/${key}` : key;
+  }
+
   async put(key: string, localPath: string): Promise<void> {
     await this.client.send(new PutObjectCommand({
-      Bucket: this.config.bucket, Key: key, Body: createReadStream(localPath),
+      Bucket: this.config.bucket, Key: this.objectPath(key), Body: createReadStream(localPath),
       ContentLength: statSync(localPath).size, ContentType: 'application/vnd.apache.parquet',
     }));
   }
 
   async get(key: string, localPath: string): Promise<void> {
-    const out = await this.client.send(new GetObjectCommand({ Bucket: this.config.bucket, Key: key }));
+    const out = await this.client.send(new GetObjectCommand({ Bucket: this.config.bucket, Key: this.objectPath(key) }));
     await pipeline(out.Body as Readable, createWriteStream(localPath));
   }
 }

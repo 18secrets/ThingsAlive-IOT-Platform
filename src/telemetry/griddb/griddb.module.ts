@@ -5,6 +5,8 @@ import { GriddbExpiryScheduler } from './griddb-expiry.scheduler';
 import { GriddbExpiryService } from './griddb-expiry.service';
 import { GriddbHealthScheduler } from './griddb-health.scheduler';
 import { GriddbHealthService } from './griddb-health.service';
+import { GriddbTimingController } from './griddb-timing.controller';
+import { GriddbTimingService } from './griddb-timing.service';
 import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from './griddb-store';
 
 /**
@@ -13,6 +15,7 @@ import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from '.
  */
 @Module({
   imports: [MailModule],
+  controllers: [GriddbTimingController],
   providers: [
     {
       provide: GRIDDB_WRITE_STORE,
@@ -27,6 +30,7 @@ import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from '.
     GriddbHealthScheduler,
     GriddbExpiryService,
     GriddbExpiryScheduler,
+    GriddbTimingService,
   ],
   exports: [GriddbHealthService, GriddbExpiryService],
 })
