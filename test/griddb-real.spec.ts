@@ -1,4 +1,9 @@
 import { containerName, GridDbTelemetryStore, gridDbConfigFromEnv, MirrorReading } from '../src/telemetry/griddb/griddb-store';
+import { DataSource } from 'typeorm';
+import { withTenantId } from '../src/scope/tenant-session';
+import { GriddbTelemetryStore } from '../src/telemetry/store/griddb-telemetry-store';
+import { NewReading } from '../src/telemetry/store/telemetry-store';
+import { createAppDataSource, createTestDataSource } from './db';
 import { MemoryGridDb } from './support/memory-griddb';
 
 /**
@@ -37,14 +42,55 @@ describeGridDb('griddb store (real GridDB)', () => {
     expect(await store.write([revised])).toBe(1);
     expect(await store.write([first, revised])).toBe(1);
   });
+});
+
+/**
+ * Two writers on one series, through the path every real write takes. The raw writer
+ * holds no lock (QGDB3): two puts into one container at once wait on each other until
+ * GridDB's transaction timeout, which this spec once asserted otherwise and the first
+ * run against a real GridDB (8 Dec) showed. What production relies on is the store's
+ * Postgres container lock in front of it, so that is what is fired twice here.
+ */
+const describeGridDbAndPg: jest.Describe = gridDbConfigFromEnv() && process.env.DB_HOST ? describe : describe.skip;
+describeGridDbAndPg('griddb store behind its container locks (real GridDB, real Postgres)', () => {
+  // A fresh account per run: GridDB keeps its containers between runs, Postgres does not.
+  const tenantId = `locks${Date.now()}`;
+  const at = new Date(Date.UTC(2026, 11, 2, 10));
+  let owner: DataSource;
+  let app: DataSource;
+  let real: GridDbTelemetryStore;
+  let store: GriddbTelemetryStore;
+
+  beforeAll(async () => {
+    owner = await createTestDataSource();
+    await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
+    await owner.runMigrations({ transaction: 'all' });
+    await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ($1, $1)`, [tenantId]);
+    app = await createAppDataSource();
+    real = new GridDbTelemetryStore(gridDbConfigFromEnv()!);
+    store = new GriddbTelemetryStore(real, real);
+  }, 120_000);
+
+  afterAll(async () => {
+    await app?.destroy();
+    await owner?.destroy();
+  });
 
   it('two overlapping batches fired together both settle and each timestamp is stored once', async () => {
-    const store = new GridDbTelemetryStore(gridDbConfigFromEnv()!);
-    const base = reading(0);
-    const batch = (v: number) => Array.from({ length: 50 }, (_, i) => ({ ...base, value: v, sourceTimestamp: new Date(at.getTime() + i * 30_000) }));
-    const results = await Promise.allSettled([store.write(batch(1)), store.write(batch(2))]);
-    expect(results.every((x) => x.status === 'fulfilled')).toBe(true);
-  });
+    const batch = (value: number): NewReading[] => Array.from({ length: 50 }, (_, i) => ({
+      tenantId, imei: 'IMEI1', signal: 'vib_x', value, unit: 'mm/s',
+      at: new Date(at.getTime() + i * 30_000), receivedAt: at, source: 'live',
+    }));
+    const results = await Promise.allSettled([1, 2].map((v) =>
+      withTenantId(app, tenantId, (m) => store.insertReadings(m, batch(v)))));
+    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+    // The first writer's batch is stored; the second finds every timestamp held and adds nothing.
+    expect(results.reduce((n, r) => n + (r.status === 'fulfilled' ? r.value : 0), 0)).toBe(50);
+    const month = new Date(Date.UTC(2026, 11, 1));
+    const held = await real.window({ tenantId, imei: 'IMEI1', signal: 'vib_x' }, month, at, new Date(at.getTime() + 49 * 30_000));
+    expect(held).toHaveLength(50);
+    expect(new Set(held.map((r) => r.value)).size).toBe(1);
+  }, 120_000);
 });
 
 /**
