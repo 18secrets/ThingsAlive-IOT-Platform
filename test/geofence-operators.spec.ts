@@ -13,8 +13,8 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const PIT: ZoneShape = { type: 'Circle', center: [77.2, 12.2], radiusM: 500 };
@@ -95,7 +95,8 @@ describeDb('QGEO2: zones in evaluation, and time in zone', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['geofence_visit', 'geofence_zone', 'domain_event', 'telemetry_reading', 'signal_binding_version',
+    await clearReadings(owner);
+    for (const t of ['geofence_visit', 'geofence_zone', 'domain_event', 'signal_binding_version',
       'device_projection', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -136,10 +137,10 @@ describeDb('QGEO2: zones in evaluation, and time in zone', () => {
     }
     // Hourly positions for 20h, newest 0.1h old: in the pit for 15h, then 50 km away.
     const readings = Array.from({ length: 20 }, (_, i) => ({ hoursAgo: 19.1 - i, away: i >= 15 }));
-    await owner.getRepository(TelemetryReading).save(readings.flatMap((r) => (['latitude', 'longitude'] as const).map((signal) => ({
-      tenantId: 'acme', imei: IMEI, signal, unit: 'deg', receivedAt: NOW, source: 'live' as const,
+    await seedReadings(owner, readings.flatMap((r) => (['latitude', 'longitude'] as const).map((signal) => ({
+      tenantId: 'acme', imei: IMEI, signal, unit: 'deg', receivedAt: NOW, source: 'live',
       value: signal === 'latitude' ? (r.away ? 12.65 : 12.2) : 77.2,
-      sourceTimestamp: new Date(NOW.getTime() - r.hoursAgo * HOUR),
+      at: new Date(NOW.getTime() - r.hoursAgo * HOUR),
     }))));
   });
 

@@ -16,6 +16,7 @@ import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { withTenantId } from '../src/scope/tenant-session';
 import { batches, simulate } from '../scripts/motor-logger-sim';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 const MIGRATION = 'StartsAllowanceUnit1764400000000';
 
@@ -60,7 +61,6 @@ describeDb('POC signals and late-published rules', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await owner.query(`SELECT ensure_telemetry_partition('2026-11-01'::date)`);
     ds = await createAppDataSource();
   }, 30_000);
 
@@ -86,13 +86,14 @@ describeDb('POC signals and late-published rules', () => {
           [b.device_id, b.batch_id, b.first_seq, b.last_seq, b.count, new Date((b.last_seq + 1) * 1000)]);
       }
     };
-    const signal = (name: string) => owner.query(
-      `SELECT "value"::float8 AS v FROM telemetry_reading WHERE imei = 'MOTOR_001' AND signal = $1 ORDER BY source_timestamp`, [name],
-    ).then((rows: { v: number }[]) => rows.map((r) => r.v));
+    // Oldest first: `all()` orders each series by time.
+    const signal = async (name: string) => memoryGridDb().all()
+      .filter((r) => r.imei === 'MOTOR_001' && r.signal === name).map((r) => r.value);
 
     beforeAll(() => { motors = new MotorIngestService(ds); });
     beforeEach(async () => {
-      await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory", "tenant_parameter" CASCADE`);
+      await clearReadings(owner);
+      await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory", "tenant_parameter" CASCADE`);
       await owner.query(`DELETE FROM "equipment_profile"`);
       const [{ id }] = await owner.query(
         `INSERT INTO "equipment_profile" ("tenant_id", "source_system", "external_id", "tier", "readiness")

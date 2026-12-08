@@ -260,7 +260,6 @@ export async function seedDemo(
     await s.entitlements.grant(PLATFORM, DEMO_TENANT, DEMO_CLASS, 'Demo tenant only (seed-only class).');
     await seedSiteAndMachines(ds, now);
     await seedTelemetry(ds, now);
-    await analyzeTelemetry(ds);
     await raiseAlerts(ds, s.alerts, now);
     return { created: true, counts: await countDemoRows(ds), invitationToken: provisioned.invitationToken, adminEmail };
   } finally {
@@ -610,9 +609,6 @@ async function seedTelemetry(ds: DataSource, now: Date): Promise<void> {
   for (const machine of DEMO_MACHINES) {
     const times = ticksOf(machine, nowMs);
 
-    for (const month of new Set(times.map((t) => new Date(t).toISOString().slice(0, 7)))) {
-      await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
-    }
 
     for (const [index, s] of DEMO_SIGNALS.entries()) {
       const noise = prng(Number(machine.externalId.slice(-2)) * 101 + index);
@@ -682,8 +678,8 @@ export interface TopUpResult {
  * coverage threshold a week after seeding and stops being newly commissioned. Since
  * 8b90917 no demo machine is 'new' (EX-05 has ninety days), so nothing is trimmed.
  *
- * Safe to run on a timer and twice at once: `uq_telemetry_reading_dedupe` refuses a
- * duplicate reading, and the insert skips it rather than failing.
+ * Safe to run on a timer and twice at once: the store keeps a reading's first copy under
+ * its container lock, and counts a repeat as a duplicate rather than failing.
  */
 export async function topUpDemo(
   ds: DataSource,
@@ -704,9 +700,6 @@ export async function topUpDemo(
     const times: number[] = [];
     for (let t = new Date(last).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
 
-    for (const month of new Set(times.map((t) => new Date(t).toISOString().slice(0, 7)))) {
-      await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
-    }
 
     let count = 0;
     for (const [index, s] of DEMO_SIGNALS.entries()) {
@@ -735,7 +728,6 @@ export async function topUpDemo(
     }
   }
   for (const [externalId, n] of Object.entries(await topUpFleet(ds, nowMs))) written[externalId] = n;
-  await analyzeTelemetry(ds);
   return { written, trimmed };
 }
 
@@ -761,9 +753,6 @@ async function continueSignal(
   const times: number[] = [];
   for (let t = new Date(last.since).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
   if (!times.length) return 0;
-  for (const month of new Set(times.map((t) => new Date(t).toISOString().slice(0, 7)))) {
-    await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
-  }
   const values = times.map((t) => demoValue(machine, signal, t, nowMs, prng(seed + Math.floor(t / STEP_MS) * 7919)));
   return runTenantSpanning(ds, 'seed:demo top-up continued telemetry', (m) => telemetry.insertReadings(
     m, simulated(imei, signal, last.unit, times, values)));
@@ -819,17 +808,6 @@ async function topUpFleet(ds: DataSource, nowMs: number): Promise<Record<string,
     written[b.external_id] = (written[b.external_id] ?? 0) + await continueSignal(ds, machine, b.imei, b.signal_key, nowMs, seed);
   }
   return written;
-}
-
-/**
- * Statistics for what was just bulk-loaded (task QPERF-COVERAGE §3). Until autovacuum
- * gets to the new rows the planner believes the partitions are near-empty and picks
- * plans to match: `coverage()` measured 299 ms on a fresh seed against 81 ms once
- * analyzed — and a fresh seed is exactly when testers first open the demo. Continuous
- * ingest needs nothing like this; autovacuum's thresholds are right for a trickle.
- */
-async function analyzeTelemetry(ds: DataSource): Promise<void> {
-  await ds.query(`ANALYZE "telemetry_reading"`);
 }
 
 // ========================================================================== reset
@@ -899,6 +877,10 @@ export async function resetDemo(ds: DataSource, env = process.env): Promise<Reco
     // The one session allowed to delete published seed-only content
     // (`ck_class_content_draft_only`), for this transaction only.
     await m.query(`SELECT set_config('ta.seed_demo', 'on', true)`);
+    // Readings first: they live in GridDB (D65), which the table pass below cannot reach,
+    // and the catalog rows that say which containers to drop are among what it deletes.
+    const series = await telemetry.removeAccount(m, DEMO_TENANT);
+    if (series) removed.griddb_series_months = series;
     // Tenant rows reference each other; delete in passes until a pass removes nothing
     // and nothing is left, rather than hand-ordering every foreign key. The `tenant` row
     // goes last: the parameter guard exempts only a tenant the seeder provisioned, and

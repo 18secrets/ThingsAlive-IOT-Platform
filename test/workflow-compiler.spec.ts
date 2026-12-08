@@ -15,6 +15,7 @@ import {
 } from '../src/workflow/workflow-spec';
 import { WorkflowService } from '../src/workflow/workflow.service';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const SS = 'ta-2.0';
 const COOLANT = 'engine_coolant_temperature';
@@ -234,9 +235,10 @@ describeDb('workflow compiler: storage, publish and the database\'s refusals', (
    * coolant; nothing watches oil.
    */
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
       TRUNCATE TABLE "alert_event", "alert_rule", "workflow_layout", "workflow_version", "workflow_definition",
-        "signal_binding_version", "telemetry_reading", "client_equipment_class_failure_mode", "client_equipment_class",
+        "signal_binding_version", "client_equipment_class_failure_mode", "client_equipment_class",
         "equipment_profile" CASCADE`);
     await owner.query(
       `INSERT INTO client_equipment_class (tenant_id, slug, name, expected_signals) VALUES ('acme', 'genset', 'Genset', $1::jsonb)`,
@@ -261,10 +263,7 @@ describeDb('workflow compiler: storage, publish and the database\'s refusals', (
        VALUES ('acme', $1, 'GEN-1', $2, $2, '', 'physical', 'IMEI-1', 'ch1', 'degC', '2026-01-01', NULL, true, 'active', 'manual', 'u', '2026-01-01')`,
       [SS, COOLANT],
     );
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-         VALUES ('acme', 'IMEI-1', $1, 90, $2, $2, 'live')`, [COOLANT, new Date(NOW.getTime() - 60_000)],
-    );
+    await seedReadings(owner, [{ tenantId: 'acme', imei: 'IMEI-1', signal: COOLANT, value: 90, at: new Date(NOW.getTime() - 60_000) }]);
     await owner.query(
       `INSERT INTO alert_rule (tenant_id, slug, name, trigger, params, applies_to, equipment_class_slug, severity, enabled,
          template_slug, template_version)
@@ -410,7 +409,7 @@ describeDb('workflow compiler: storage, publish and the database\'s refusals', (
     const out = await workflows.publish(acme, wf.id, 1, NOW);
     expect(out.readiness!.map((r) => [r.machine.externalId, r.state])).toEqual([['GEN-1', 'ready'], ['GEN-2', 'not_configured']]);
 
-    await owner.query(`TRUNCATE TABLE telemetry_reading`);
+    await clearReadings(owner);
     const stale = await create(one, 'coolant-stale');
     const plan = await workflows.compile(acme, stale.id, 1, NOW);
     expect(plan.readiness.map((r) => r.signals[0].reason)).toEqual(['no_readings', 'unbound']);

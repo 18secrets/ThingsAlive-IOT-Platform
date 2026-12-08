@@ -7,14 +7,13 @@ import { DeviceHealthService } from '../src/device-health/services/device-health
 import { CLIENT_SOURCE_SYSTEM } from '../src/equipment/equipment-profile.entity';
 import { EquipmentService } from '../src/equipment/services/equipment.service';
 import { PlantService } from '../src/equipment/services/plant.service';
-import { TelemetryWindowReader } from '../src/kpi/services/telemetry-window-reader';
 import { createLegacyDataSource } from '../src/legacy/legacy-source';
 import { LegacyTelemetryReader } from '../src/legacy/legacy-telemetry.reader';
 import { PredictionService } from '../src/prediction/services/prediction.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SensorMapProjection } from '../src/projection/entities/sensor-map-projection.entity';
 import { ArtifactEmitter, EmitterRegistry, ReplayPlan } from '../src/proposal/emitter';
-import { PREDICTION_IS_NOT_A_KIND, PROPOSAL_KINDS, REPLAY_WINDOW_DAYS } from '../src/proposal/proposal-kinds';
+import { PREDICTION_IS_NOT_A_KIND, PROPOSAL_KINDS } from '../src/proposal/proposal-kinds';
 import { ProposalService, ProposalView } from '../src/proposal/proposal.service';
 import { ReplayService } from '../src/proposal/replay.service';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
@@ -26,6 +25,7 @@ import { compileWorkflow, WorkflowSpec, WorkflowSpecError } from '../src/workflo
 import { PredictionWorkRaiser } from '../src/work/services/prediction-work-raiser.service';
 import { createAppDataSource, createTestDataSource, describeDb, TEST_DB, undoMigrationNamed } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, FixtureReading, seedReadings } from './support/memory-griddb';
 
 const SS = 'ta-2.0';
 const COOLANT = 'engine_coolant_temperature';
@@ -160,9 +160,6 @@ describeDb('artifact proposals: the substrate, the gate and replay', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    for (const month of ['2026-05-01', '2026-06-01', '2026-07-01', '2026-08-01', '2026-09-01', '2026-10-01']) {
-      await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
-    }
     ds = await createAppDataSource();
     replays = new ReplayService(ds);
   }, 60_000);
@@ -178,9 +175,10 @@ describeDb('artifact proposals: the substrate, the gate and replay', () => {
    */
   beforeEach(async () => {
     delete process.env.PROPOSAL_REPLAY_MAX_FIRES;
+    await clearReadings(owner);
     await owner.query(`
       TRUNCATE TABLE "proposal_rule_enablement", "replay_run", "alert_event", "alert_rule", "workflow_layout", "workflow_version",
-        "workflow_definition", "artifact_proposal", "signal_binding_version", "telemetry_reading", "equipment_shift",
+        "workflow_definition", "artifact_proposal", "signal_binding_version", "equipment_shift",
         "client_equipment_class", "equipment_profile" CASCADE`);
     await owner.query(
       `INSERT INTO client_equipment_class (tenant_id, slug, name, expected_signals, template_version, template_checksum)
@@ -212,13 +210,15 @@ describeDb('artifact proposals: the substrate, the gate and replay', () => {
   });
 
   /** `perDay` readings of coolant at `value` on each of the `days` days before NOW, inside the shift. */
-  const seed = (days: number, perDay: number, value: number, firstDay = 1) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-     SELECT 'acme', 'IMEI-1', $1, $2, ts, ts, 'live' FROM (
-       SELECT $3::timestamptz - make_interval(days => d) + interval '8 hours' + make_interval(mins => k) AS ts
-         FROM generate_series($4::int, $4::int + $5::int - 1) d, generate_series(0, $6::int - 1) k) x`,
-    [COOLANT, value, NOW, firstDay, days, perDay],
-  );
+  const seed = (days: number, perDay: number, value: number, firstDay = 1) => {
+    const rows: FixtureReading[] = [];
+    for (let d = firstDay; d < firstDay + days; d++) {
+      for (let k = 0; k < perDay; k++) {
+        rows.push({ tenantId: 'acme', imei: 'IMEI-1', signal: COOLANT, value, at: new Date(NOW.getTime() - d * DAY + 8 * 3_600_000 + k * 60_000) });
+      }
+    }
+    return seedReadings(owner, rows);
+  };
 
   const proposeWorkflow = (spec = coolantSpec(), scope = boss, idem = key()) =>
     proposals.propose(scope, { kind: 'workflow', seed: { spec }, idempotencyKey: idem }, NOW) as Promise<ProposalView>;
@@ -311,7 +311,7 @@ describeDb('artifact proposals: the substrate, the gate and replay', () => {
     expect(thirteen.gateOutcome).toBe('insufficient_history');
     expect(thirteen.gateDetail!.reason).toContain(`${COOLANT} has 260 reading(s) over 13 day(s)`);
 
-    await owner.query(`TRUNCATE telemetry_reading`);
+    await clearReadings(owner);
     await seed(13, 14, 90);
     await seed(1, 17, 90, 14);
     const short = await proposeWorkflow();
@@ -363,14 +363,6 @@ describeDb('artifact proposals: the substrate, the gate and replay', () => {
       `INSERT INTO alert_event (tenant_id, rule_id, rule_name, source_system, external_id, severity, summary, evidence, state, fired_at)
          VALUES ('acme', gen_random_uuid(), 'x', 'x', 'x', 'high', 'x', '{}', 'open', now())`,
     ))).rejects.toThrow(/read-only transaction/);
-  });
-
-  it('14. the replay read touches only partitions inside its 90 days', async () => {
-    const from = new Date(NOW.getTime() - REPLAY_WINDOW_DAYS * DAY);
-    const { partitions } = await replays.readOnly('acme', (m) => new TelemetryWindowReader().explainSegmentRows(
-      m, 'acme', [{ signal: COOLANT, imei: 'IMEI-1', from: new Date('2026-01-01'), to: null }], from, NOW,
-    ));
-    expect(partitions).toEqual(['2026_07', '2026_08', '2026_09', '2026_10']);
   });
 
   it('15. an unvalidated approval materialises its rules off; switching one on directly is refused; through the proposal it is recorded', async () => {

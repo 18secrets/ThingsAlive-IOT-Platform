@@ -7,10 +7,10 @@ import { EquipmentScenario } from '../src/activation/entities/equipment-scenario
 import { BaselineService } from '../src/prediction/services/baseline.service';
 import { PredictionService } from '../src/prediction/services/prediction.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 /**
  * Opening one signal of a scenario card: its readings, and the lines it was judged
@@ -41,10 +41,6 @@ describeDb('prediction signal detail', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    // The fixtures are pinned to August–September 2026, but the migration only builds
-    // partitions from two months before the day it runs, so a fresh database stops
-    // covering them as the calendar moves on. Build the fixture months explicitly.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-08-01'::date), ensure_telemetry_partition('2026-09-01'::date)`);
     ds = await createAppDataSource();
     baselines = new BaselineService(ds);
     predictions = new PredictionService(ds);
@@ -53,7 +49,7 @@ describeDb('prediction signal detail', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   const reading = (signal: string, value: number, at: Date) => ({
-    tenantId: 'acme', imei: IMEI, signal, value, unit: 'degC', sourceTimestamp: at, receivedAt: NOW, source: 'live' as const,
+    tenantId: 'acme', imei: IMEI, signal, value, unit: 'degC', at, receivedAt: NOW, source: 'live',
   });
 
   /** Mean 80, sample deviation about 2.025: the same history the scorer's own suite uses. */
@@ -61,12 +57,13 @@ describeDb('prediction signal detail', () => {
     reading('coolant_temp', i % 2 === 0 ? 78 : 82, new Date(NOW.getTime() - (i + 1) * 12 * 3_600_000)));
 
   const add = (...rows: [number, number][]) => runTenantSpanning(owner, 'test fixture', (m) =>
-    m.getRepository(TelemetryReading).save(rows.map(([value, secondsAfter]) =>
+    seedReadingsIn(m, rows.map(([value, secondsAfter]) =>
       reading('coolant_temp', value, new Date(NOW.getTime() + secondsAfter * 1000)))));
 
   beforeEach(async () => {
+    await clearReadings(owner);
     for (const t of ['work_order_event', 'work_order', 'work_order_counter', 'prediction', 'prediction_baseline',
-      'telemetry_reading', 'equipment_scenario', 'device_projection', 'client_scenario']) {
+      'equipment_scenario', 'device_projection', 'client_scenario']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
     await runTenantSpanning(owner, 'test fixture', async (m) => {
@@ -89,7 +86,7 @@ describeDb('prediction signal detail', () => {
         activatedBy: 'u-admin', activatedAt: NOW, stateChangedBy: 'u-admin',
         stateChangedAt: NOW, stateReason: null, lastEvaluatedAt: null,
       });
-      await m.getRepository(TelemetryReading).save(history());
+      await seedReadingsIn(m, history());
     });
     await baselines.refresh(acme, asset, 30, NOW);
   });

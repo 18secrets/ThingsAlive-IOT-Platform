@@ -10,8 +10,8 @@ import {
 } from '../src/signal-binding/services/signal-freshness';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 
@@ -76,7 +76,8 @@ describeDb('signal freshness: coverage() and version-pinning', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'device_inventory',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'device_inventory',
       'equipment_class_sensor_requirement', 'equipment_profile', 'equipment_class_profile']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -125,16 +126,16 @@ describeDb('signal freshness: coverage() and version-pinning', () => {
 
   it('7. two signals on one machine with different thresholds resolve independently — one stale, '
     + 'one ready, in the same response', async () => {
-    await owner.getRepository(TelemetryReading).save([
+    await seedReadings(owner, [
       // coolant: last reading 10 minutes ago, threshold 300s (5 min) → stale.
       {
         tenantId: TENANT, imei: IMEI_COOLANT, signal: 'coolant_temp_c', value: 80, unit: 'degC',
-        sourceTimestamp: new Date(AT.getTime() - 10 * 60 * 1000), receivedAt: AT, source: 'live' as const,
+        at: new Date(AT.getTime() - 10 * 60 * 1000), receivedAt: AT, source: 'live',
       },
       // oil: last reading 10 minutes ago, threshold defaults to 900s (15 min) → ready.
       {
         tenantId: TENANT, imei: IMEI_OIL, signal: 'oil_pressure_kpa', value: 500, unit: 'kPa',
-        sourceTimestamp: new Date(AT.getTime() - 10 * 60 * 1000), receivedAt: AT, source: 'live' as const,
+        at: new Date(AT.getTime() - 10 * 60 * 1000), receivedAt: AT, source: 'live',
       },
     ]);
 

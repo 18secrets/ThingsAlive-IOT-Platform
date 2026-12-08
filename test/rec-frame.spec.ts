@@ -22,8 +22,8 @@ import { renderTemplateFrame } from '../src/rec-frame/render';
 import { BUNDLE_STATE_KEYS, NOT_PHRASED, TEMPLATES } from '../src/rec-frame/templates';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const SECRET = 'test-secret-rec-frame';
@@ -89,8 +89,9 @@ describeDb('rec frame: templates, critic, model seam', () => {
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "rec_frame", "rec_evidence_bundle", "telemetry_reading", "signal_binding_version", "alert_event", "alert_rule",
+      TRUNCATE TABLE "rec_frame", "rec_evidence_bundle", "signal_binding_version", "alert_event", "alert_rule",
         "work_order", "equipment_service_record", "tenant_parameter", "incident",
         "client_equipment_class_recommendation", "client_equipment_class_failure_mode", "client_equipment_class",
         "equipment_profile", "equipment_class_sensor_requirement", "equipment_class_profile", "plant"
@@ -139,10 +140,10 @@ describeDb('rec frame: templates, critic, model seam', () => {
           discoveredBy: 'manual', approvedBy: 'u', approvedAt: NOW,
         });
         const ago = opts.stale?.includes(s) ? 2 * HOUR : 0.05 * HOUR;
-        await m.getRepository(TelemetryReading).save({
-          tenantId: tenant, imei, signal: s, value: 50, unit: 'u', sourceTimestamp: new Date(NOW.getTime() - ago),
-          receivedAt: NOW, source: 'live' as const,
-        });
+        await seedReadingsIn(m, [{
+          tenantId: tenant, imei, signal: s, value: 50, unit: 'u', at: new Date(NOW.getTime() - ago),
+          receivedAt: NOW, source: 'live',
+        }]);
       }
     });
     return { sourceSystem: SS, externalId };

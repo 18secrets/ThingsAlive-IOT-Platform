@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import { readMachineLive } from '../src/page/live-machine';
 import { withTenantId } from '../src/scope/tenant-session';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const SS = 'iot-platform-1';
 const NOW = new Date('2026-11-24T12:00:00Z');
@@ -30,15 +31,15 @@ describeDb('a motor logger\'s connection is its last upload', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "telemetry_reading", "device_projection", "motor_upload_log" RESTART IDENTITY CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "device_projection", "motor_upload_log" RESTART IDENTITY CASCADE`);
     await owner.query(
       `INSERT INTO "device_projection" (source_system, external_id, tenant_id, checksum, imei, equipment_external_id)
        VALUES ($1, 'dev-MOTOR_001', 'acme', 'x', 'MOTOR_001', 'PUMP-01')`, [SS]);
   });
 
-  const reading = (imei: string, signal: string, at: Date) => owner.query(
-    `INSERT INTO "telemetry_reading" (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     VALUES ('acme', $1, $2, 1, null, $3, $3, 'test')`, [imei, signal, at]);
+  const reading = (imei: string, signal: string, at: Date) =>
+    seedReadings(owner, [{ tenantId: 'acme', imei, signal, value: 1, at, source: 'test' }]);
   const upload = (at: Date, deviceId = 'MOTOR_001') => owner.query(
     `INSERT INTO "motor_upload_log" (device_id, batch_id, first_seq, last_seq, record_count, stored_count, received_at)
      VALUES ($1, 'b', 1, 50, 50, 50, $2)`, [deviceId, at]);

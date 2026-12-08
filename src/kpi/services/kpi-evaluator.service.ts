@@ -21,7 +21,7 @@ import { BindingSegment, bindingSegments, overlapping, SignalBindingService } fr
 import { classifyFreshness, DEFAULT_STALE_AFTER_SECONDS, resolveStaleAfterSeconds } from '../../signal-binding/services/signal-freshness';
 import { WorkOrder } from '../../work/entities/work-order.entity';
 import { Coverage, EquipmentRef, KpiEnvelope, Readiness, Reason, SeriesPoint } from '../types';
-import { BucketAggregate, TelemetrySegment } from './telemetry-window-reader';
+import { BucketAggregate, TelemetrySegment } from '../../telemetry/store/telemetry-store';
 import { loadOperatingGate } from './operating-gate';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { scheduledIntervals } from '../../utilization/services/availability';

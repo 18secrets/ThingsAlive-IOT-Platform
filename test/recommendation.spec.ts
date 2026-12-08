@@ -9,12 +9,12 @@ import { RecommendationService } from '../src/catalog/services/recommendation.se
 import { EquipmentProfile } from '../src/equipment/equipment-profile.entity';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SensorMapProjection } from '../src/projection/entities/sensor-map-projection.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { ClientEquipmentClass } from '../src/client-catalog/entities/client-equipment-class.entity';
 import { ClientScenario } from '../src/client-catalog/entities/client-scenario.entity';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 /**
  * Which scenarios an asset can run, and why not (task P1-10).
@@ -31,11 +31,9 @@ describeDb('recommendations', () => {
   let service: RecommendationService;
 
   const SOURCE = 'iot-platform-1';
-  // Relative to the real clock, not a pinned calendar date (task fix/ci-green):
-  // a fixed NOW drifts away from `date_trunc('month', now() − 2 months)`, the
-  // earliest partition TelemetryPartitioning's forward-only buffer creates, and
-  // a reading seeded far enough behind a stale NOW eventually lands in a month
-  // with no partition at all — not a bug in the reading, a bug in the fixture.
+  // Relative to the real clock, not a pinned calendar date (task fix/ci-green). It
+  // was the Postgres partitions' forward-only buffer that made a pinned date rot;
+  // readings left Postgres (D65), but nothing here needs a pinned date either.
   const NOW = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
 
   const acme: RequestScope = {
@@ -60,7 +58,8 @@ describeDb('recommendations', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'sensor_map_projection', 'device_projection',
+    await clearReadings(owner);
+    for (const t of ['sensor_map_projection', 'device_projection',
       'equipment_profile', 'client_scenario', 'client_equipment_class',
       'client_catalog_entitlement', 'scenario_definition', 'equipment_class_profile']) {
       await owner.query(`DELETE FROM "${t}"`);
@@ -131,10 +130,7 @@ describeDb('recommendations', () => {
       }
       if (opts.firstReadingDaysAgo != null) {
         const at = new Date(NOW.getTime() - opts.firstReadingDaysAgo * 86_400_000);
-        await m.getRepository(TelemetryReading).save({
-          tenantId: 'acme', imei, signal: 'fuel_level', value: 50, unit: '%',
-          sourceTimestamp: at, receivedAt: at, source: 'live',
-        });
+        await seedReadingsIn(m, [{ tenantId: 'acme', imei, signal: 'fuel_level', value: 50, unit: '%', at }]);
       }
     });
   }

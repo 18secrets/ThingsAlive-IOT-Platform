@@ -11,6 +11,7 @@ import { createApp } from '../src/main';
 import { PageService } from '../src/page/page.service';
 import { FailureModeRow, ReadinessRow } from '../src/page/page-widgets';
 import { createTestDataSource, describeDb } from './db';
+import { memoryGridDb } from './support/memory-griddb';
 
 /** A Tuesday, 12:30 in Pune — the seed's own test clock. */
 const SEEDED = new Date('2026-10-06T07:00:00.000Z');
@@ -64,10 +65,10 @@ describeDb('seed:demo top-up', () => {
   };
   const openAlertsOn = async (externalId: string) =>
     (await alerts.listEvents(demo, { state: ['open', 'acknowledged'] })).filter((e) => e.externalId === externalId);
-  const readingCount = async () => {
-    const [{ n }] = await owner.query(`SELECT count(*)::int AS n FROM telemetry_reading WHERE tenant_id = $1`, [DEMO_TENANT]);
-    return n as number;
-  };
+  const readingCount = async () => memoryGridDb().count(DEMO_TENANT);
+  /** One machine's stored readings, oldest first, optionally of one signal. */
+  const stored = (externalId: string, signal?: string) => memoryGridDb().all(DEMO_TENANT)
+    .filter((r) => r.imei === imeiOf(machine(externalId)) && (signal === undefined || r.signal === signal));
 
   // ==================================================================== the defect
   it('without a top-up, three hours after seeding even the healthy machine reads stale (D-001 as found)', async () => {
@@ -92,16 +93,9 @@ describeDb('seed:demo top-up', () => {
     // machines that are not quiet — once, whichever call wrote them. Counted after the
     // seed clock, because EX-05's trim removes the same three hours from its far end.
     const ticks = (LATER.getTime() - SEEDED.getTime()) / (CADENCE_SECONDS * 1000);
-    const [{ n }] = await owner.query(
-      `SELECT count(*)::int AS n FROM telemetry_reading WHERE tenant_id = $1 AND source_timestamp > $2`,
-      [DEMO_TENANT, SEEDED],
-    );
-    expect(n).toBe(ticks * 6 * 5);
-    const [{ dupes }] = await owner.query(
-      `SELECT count(*)::int AS dupes FROM (SELECT 1 FROM telemetry_reading WHERE tenant_id = $1
-         GROUP BY imei, signal, source_timestamp HAVING count(*) > 1) d`, [DEMO_TENANT],
-    );
-    expect(dupes).toBe(0);
+    // GridDB keys a series by its timestamp, so a duplicate cannot be stored; the exact
+    // count is what shows neither call wrote a reading the other had already written.
+    expect(memoryGridDb().all(DEMO_TENANT).filter((r) => r.at > SEEDED)).toHaveLength(ticks * 6 * 5);
   });
 
   it('run again at the same clock, it writes nothing', async () => {
@@ -119,23 +113,16 @@ describeDb('seed:demo top-up', () => {
 
   it('EX-02 trending: ready, its new readings still under the 105 °C bound, no alert', async () => {
     expect((await kpis('EX-02', LATER)).get('avg_coolant_temp')!.readiness).toBe('ready');
-    const [{ max }] = await owner.query(
-      `SELECT max(value) AS max FROM telemetry_reading
-        WHERE tenant_id = $1 AND imei = $2 AND signal = 'engine_coolant_temperature' AND source_timestamp > $3`,
-      [DEMO_TENANT, imeiOf(machine('EX-02')), SEEDED],
-    );
-    expect(Number(max)).toBeLessThan(105);
+    const fresh = stored('EX-02', 'engine_coolant_temperature').filter((r) => r.at > SEEDED);
+    expect(fresh.length).toBeGreaterThan(0);
+    expect(Math.max(...fresh.map((r) => r.value))).toBeLessThan(105);
     expect(await openAlertsOn('EX-02')).toEqual([]);
   });
 
   it('EX-03 breaching: still six of the last ten running readings past 105 °C, one open alert, COOLANT_OVERHEAT active', async () => {
-    const last: { value: number }[] = await owner.query(
-      `SELECT value FROM telemetry_reading
-        WHERE tenant_id = $1 AND imei = $2 AND signal = 'engine_coolant_temperature' AND source_timestamp <= $3
-        ORDER BY source_timestamp DESC LIMIT 10`,
-      [DEMO_TENANT, imeiOf(machine('EX-03')), LATER],
-    );
-    expect(last.filter((r) => Number(r.value) > 105)).toHaveLength(6);
+    const last = stored('EX-03', 'engine_coolant_temperature').filter((r) => r.at <= LATER).slice(-10);
+    expect(last).toHaveLength(10);
+    expect(last.filter((r) => r.value > 105)).toHaveLength(6);
     expect((await openAlertsOn('EX-03')).map((e) => [e.severity, e.state])).toEqual([['high', 'open']]);
     const page = await pages.machinePage(demo, ref('EX-03'), LATER);
     const modes = page.widgets.find((w) => w.widgetKey === 'failure_modes')!.data as FailureModeRow[];
@@ -144,11 +131,9 @@ describeDb('seed:demo top-up', () => {
   });
 
   it('EX-04 gone quiet: not topped up — still stale, not no_readings', async () => {
-    const [{ last }] = await owner.query(
-      `SELECT max(source_timestamp) AS last FROM telemetry_reading WHERE tenant_id = $1 AND imei = $2`,
-      [DEMO_TENANT, imeiOf(machine('EX-04'))],
-    );
-    expect(new Date(last).getTime()).toBeLessThanOrEqual(SEEDED.getTime() - 3 * 86_400_000);
+    const held = stored('EX-04');
+    expect(held.length).toBeGreaterThan(0);
+    expect(Math.max(...held.map((r) => r.at.getTime()))).toBeLessThanOrEqual(SEEDED.getTime() - 3 * 86_400_000);
     const rows = [...(await readiness('EX-04', LATER)).values()];
     expect(rows.every((r) => r.reason === 'stale')).toBe(true);
   });
@@ -172,17 +157,12 @@ describeDb('seed:demo top-up', () => {
   // The trim is for a machine in the 'new' state, and since 8b90917 the demo has none: a
   // top-up that trimmed anyway would be eating a healthy machine's baseline.
   it('ten days on, nothing is trimmed and EX-05 keeps its history and its ready baseline', async () => {
-    const before = await owner.query(
-      `SELECT min(source_timestamp) AS first FROM telemetry_reading WHERE tenant_id = $1 AND imei = $2`,
-      [DEMO_TENANT, imeiOf(machine('EX-05'))],
-    );
+    const first = () => Math.min(...stored('EX-05').map((r) => r.at.getTime()));
+    const before = first();
     const result = await topUpDemo(owner, { now: MUCH_LATER, env: ENABLED });
     expect(result.trimmed).toBe(0);
-    const after = await owner.query(
-      `SELECT min(source_timestamp) AS first FROM telemetry_reading WHERE tenant_id = $1 AND imei = $2`,
-      [DEMO_TENANT, imeiOf(machine('EX-05'))],
-    );
-    expect(new Date(after[0].first).getTime()).toBe(new Date(before[0].first).getTime());
+    expect(Number.isFinite(before)).toBe(true);
+    expect(first()).toBe(before);
     const envelopes = await kpis('EX-05', MUCH_LATER);
     expect(envelopes.get('avg_coolant_temp')!.readiness).toBe('ready');
     expect(envelopes.get('coolant_vs_baseline')!.readiness).toBe('ready');

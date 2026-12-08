@@ -8,6 +8,7 @@ import { ChainNode } from '../src/intelligence/services/causal-chain';
 import { ChainService, validateChain } from '../src/intelligence/services/chain.service';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 import { bindProjectedDevice } from './bind-projected-devices';
 
 const OIL: ChainNode = {
@@ -130,11 +131,7 @@ describeDb('chain authoring and diagnosis', () => {
 
   /** Put a reading on the wire for this machine, `agoSeconds` before NOW. */
   const reading = async (signal: string, value: number, agoSeconds: number) => {
-    await runTenantSpanning(owner, 'test fixture', (m) => m.query(
-      `INSERT INTO "telemetry_reading"
-         ("tenant_id","imei","signal","value","unit","source_timestamp","received_at","source")
-       VALUES ('acme',$1,$2,$3,null,$4,$4,'live') ON CONFLICT DO NOTHING`,
-      [IMEI, signal, value, new Date(NOW.getTime() - agoSeconds * 1000)]));
+    await seedReadings(owner, [{ tenantId: 'acme', imei: IMEI, signal, value, at: new Date(NOW.getTime() - agoSeconds * 1000) }]);
   };
 
   /** Load, oil and coolant placed exactly where the chain predicts, plus offsets. */
@@ -161,7 +158,8 @@ describeDb('chain authoring and diagnosis', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['causal_chain', 'telemetry_reading', 'sensor_map_projection',
+    await clearReadings(owner);
+    for (const t of ['causal_chain', 'sensor_map_projection',
       'device_projection',
       'equipment_placement_event', 'equipment_profile', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);

@@ -9,13 +9,11 @@ import { EquipmentProfile } from '../src/equipment/equipment-profile.entity';
 import { Plant } from '../src/equipment/entities/plant.entity';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
-import { TelemetryWindowReader } from '../src/kpi/services/telemetry-window-reader';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
-import { runTenantSpanning } from '../src/scope/tenant-session';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, seedReadings as storeReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -44,7 +42,8 @@ describeDb('QCE2.1: series evaluation', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'alert_event', 'alert_rule',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'alert_event', 'alert_rule',
       'device_projection', 'equipment_shift', 'equipment_profile', 'client_formula', 'client_equipment_class', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -99,10 +98,10 @@ describeDb('QCE2.1: series evaluation', () => {
     return compiled;
   };
 
-  const seedReadings = async (points: { hoursAgo: number; value: number }[]) => owner.getRepository(TelemetryReading).save(
+  const seedReadings = async (points: { hoursAgo: number; value: number }[]) => storeReadings(owner,
     points.map((p) => ({
       tenantId: 'acme', imei: IMEI, signal: 'coolant_temp_c', value: p.value, unit: 'degC',
-      sourceTimestamp: new Date(NOW.getTime() - p.hoursAgo * HOUR), receivedAt: NOW, source: 'live' as const,
+      at: new Date(NOW.getTime() - p.hoursAgo * HOUR), receivedAt: NOW, source: 'live',
     })),
   );
 
@@ -123,9 +122,9 @@ describeDb('QCE2.1: series evaluation', () => {
       expectedPeriodSeconds: null, isPrimary: true, status: 'active',
       discoveredFrom: null, discoveredBy: 'manual', approvedBy: 'u-master', approvedAt: NOW,
     });
-    await owner.getRepository(TelemetryReading).save(hoursAgo.map((h) => ({
+    await storeReadings(owner, hoursAgo.map((h) => ({
       tenantId: 'acme', imei: IMEI, signal: 'engine_running_status', value: 1, unit: 'state',
-      sourceTimestamp: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live' as const,
+      at: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live',
     })));
   };
 
@@ -285,17 +284,7 @@ describeDb('QCE2.1: series evaluation', () => {
     });
   });
 
-  describe('§3 and §6: partitions and performance', () => {
-    it('§3: a bucketed 12h-window query touches exactly one partition', async () => {
-      await saveFormula('coolant_series', 'coolant_temp_c');
-      await seedReadings([{ hoursAgo: 1, value: 80 }]);
-      const reader = new TelemetryWindowReader();
-      const { partitions } = await runTenantSpanning(owner, 'test fixture', (m) => reader.explainBucketed(
-        m, 'acme', [IMEI], ['coolant_temp_c'], 300, new Date(NOW.getTime() - 12 * HOUR), NOW,
-      ));
-      expect(partitions).toEqual(['2026_09']);
-    });
-
+  describe('§6: performance', () => {
     it('§6: one series KPI (12h, 5m buckets) and twenty mixed widgets, measured', async () => {
       await saveFormula('coolant_series', 'coolant_temp_c');
       await seedReadings([{ hoursAgo: 1, value: 80 }, { hoursAgo: 0.5, value: 85 }]);

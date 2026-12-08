@@ -10,8 +10,8 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, seedReadings as storeReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const SIGNALS = [
@@ -117,7 +117,8 @@ describeDb('QCE5: evaluating comparisons', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'device_projection',
       'equipment_shift', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -161,10 +162,10 @@ describeDb('QCE5: evaluating comparisons', () => {
     });
   };
 
-  const seedReadings = (points: { hoursAgo: number; value: number }[]) => owner.getRepository(TelemetryReading).save(
+  const seedReadings = (points: { hoursAgo: number; value: number }[]) => storeReadings(owner,
     points.map((p) => ({
       tenantId: 'acme', imei: IMEI, signal: 'coolant_temp_c', value: p.value, unit: 'degC',
-      sourceTimestamp: new Date(NOW.getTime() - p.hoursAgo * HOUR), receivedAt: NOW, source: 'live' as const,
+      at: new Date(NOW.getTime() - p.hoursAgo * HOUR), receivedAt: NOW, source: 'live',
     })),
   );
 
@@ -185,9 +186,9 @@ describeDb('QCE5: evaluating comparisons', () => {
       expectedPeriodSeconds: null, isPrimary: true, status: 'active',
       discoveredFrom: null, discoveredBy: 'manual', approvedBy: 'u-master', approvedAt: NOW,
     });
-    await owner.getRepository(TelemetryReading).save(hoursAgo.map((h) => ({
+    await storeReadings(owner, hoursAgo.map((h) => ({
       tenantId: 'acme', imei: IMEI, signal: 'engine_running_status', value: 1, unit: 'state',
-      sourceTimestamp: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live' as const,
+      at: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live',
     })));
   };
 

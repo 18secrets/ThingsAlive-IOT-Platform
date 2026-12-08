@@ -20,8 +20,8 @@ import { WIDGET_PRODUCERS } from '../src/page/page-widgets';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const SECRET = 'test-secret-composed-page';
@@ -62,8 +62,9 @@ describeDb('composed page', () => {
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "telemetry_reading", "signal_binding_version", "device_projection", "device_inventory", "alert_event", "alert_rule",
+      TRUNCATE TABLE "signal_binding_version", "device_projection", "device_inventory", "alert_event", "alert_rule",
         "work_order", "client_equipment_class_layout", "client_equipment_class_recommendation",
         "client_equipment_class_failure_mode", "client_formula", "client_equipment_class", "equipment_profile",
         "equipment_class_sensor_requirement", "equipment_class_profile", "plant"
@@ -142,9 +143,9 @@ describeDb('composed page', () => {
         });
         if (opts.silent) continue;
         const value = opts.values?.[s.signal] ?? 80;
-        await m.getRepository(TelemetryReading).save([0.2, 0.1].map((hoursAgo) => ({
+        await seedReadingsIn(m, [0.2, 0.1].map((hoursAgo) => ({
           tenantId: tenant, imei, signal: s.signal, value, unit: s.unit,
-          sourceTimestamp: new Date(NOW.getTime() - hoursAgo * HOUR), receivedAt: NOW, source: 'live' as const,
+          at: new Date(NOW.getTime() - hoursAgo * HOUR), receivedAt: NOW, source: 'live',
         })));
       }
     });

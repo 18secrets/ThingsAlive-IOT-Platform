@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { batches, simulate, SimRecord } from '../scripts/motor-logger-sim';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 /**
  * Trips inferred from the readings around each stop (Crompton POC T7, "trip logged with
@@ -34,16 +35,15 @@ describeDb('motor loggers: trips inferred from each stop', () => {
     }
   };
   const trips = async () => {
-    const rows: { signal: string; n: number }[] = await owner.query(
-      `SELECT signal, sum(value)::int AS n FROM telemetry_reading WHERE signal LIKE 'trip_%' GROUP BY 1 ORDER BY 1`);
-    return Object.fromEntries(rows.map((r) => [r.signal, r.n]));
+    const n: Record<string, number> = {};
+    for (const r of memoryGridDb().all().filter((r) => r.signal.startsWith('trip_'))) n[r.signal] = (n[r.signal] ?? 0) + Number(r.value);
+    return Object.fromEntries(Object.keys(n).sort().map((s) => [s, n[s]]));
   };
 
   beforeAll(async () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await owner.query(`SELECT ensure_telemetry_partition('2026-11-01'::date)`);
     ds = await createAppDataSource();
     motors = new MotorIngestService(ds);
   }, 30_000);
@@ -51,7 +51,8 @@ describeDb('motor loggers: trips inferred from each stop', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory", "tenant_parameter" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory", "tenant_parameter" CASCADE`);
     await owner.query(`DELETE FROM "equipment_profile"`);
     const [{ id }] = await owner.query(
       `INSERT INTO "equipment_profile" ("tenant_id", "source_system", "external_id", "tier", "readiness")

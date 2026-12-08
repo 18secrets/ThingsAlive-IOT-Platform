@@ -14,7 +14,7 @@ export const WIDGET_PRODUCERS: Readonly<Record<WidgetType, string>> = Object.fre
   kpi_number: 'KpiEvaluatorService.evaluateAll',
   kpi_gauge: 'KpiEvaluatorService.evaluateAll',
   kpi_chart: 'KpiEvaluatorService.evaluateAll',
-  signal_chart: 'TelemetryWindowReader.readBucketed',
+  signal_chart: 'TelemetryStore.readBucketed',
   readiness_list: 'SignalBindingService.coverage',
   alert_list: 'AlertService.listEvents',
   work_order_list: 'WorkOrderService.list',

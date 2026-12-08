@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 const MIGRATION = 'MotorFirmwareScores1766100000000';
 
@@ -49,9 +50,9 @@ describeDb('motor firmware scores: from the receiver to telemetry', () => {
       `INSERT INTO motor_upload_log (device_id, batch_id, first_seq, last_seq, record_count, stored_count, boot, lost_total, dropped_total, received_at)
        VALUES ('MOTOR_001', 'MOTOR_001-1000-1119', 1000, 1119, 120, 120, 7, 0, 0, $1)`, [RECEIVED]);
   };
-  const minuteOf = (signal: string) => owner.query(
-    `SELECT to_char(source_timestamp AT TIME ZONE 'UTC', 'HH24:MI') AS minute, value::float8 AS value, unit
-       FROM telemetry_reading WHERE imei = 'MOTOR_001' AND signal = $1 ORDER BY source_timestamp`, [signal]);
+  const minuteOf = async (signal: string) => memoryGridDb().all()
+    .filter((r) => r.imei === 'MOTOR_001' && r.signal === signal)
+    .map((r) => ({ minute: r.at.toISOString().slice(11, 16), value: Number(r.value), unit: r.unit }));
 
   beforeAll(async () => {
     owner = await createTestDataSource();
@@ -64,7 +65,8 @@ describeDb('motor firmware scores: from the receiver to telemetry', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory" CASCADE`);
     await owner.query(`INSERT INTO "device_inventory" ("imei", "tenant_id", "state") VALUES ('MOTOR_001', 'motors', 'assigned')`);
   });
 

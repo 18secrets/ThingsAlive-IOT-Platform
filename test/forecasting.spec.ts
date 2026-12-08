@@ -19,7 +19,9 @@ import { createApp } from '../src/main';
 import { PageService } from '../src/page/page.service';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { tryTakePassLock } from '../src/shift/services/pass-lock';
+import { containerName } from '../src/telemetry/griddb/griddb-store';
 import { createTestDataSource, ensureFixtureMonths, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'Forecasting1761100000000';
 const HOUR = 3_600_000;
@@ -71,12 +73,30 @@ describeDb('forecasting: the pass, the band and the chart', () => {
 
   afterAll(async () => { rmSync(RECORD, { force: true }); await app?.close(); await owner?.destroy(); });
 
-  const readings = (imei: string, signal: string, from: Date, to: Date, base: number) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     SELECT CASE WHEN $1 LIKE 'G2%' THEN 'globex' ELSE 'acme' END, $1, $2,
-            $3 + 2 * sin(extract(epoch FROM ts) / 3600 * 2 * pi() / 24), 'u', ts, ts, 'live'
-       FROM generate_series($4::timestamptz, $5::timestamptz, interval '30 minutes') ts`,
-    [imei, signal, base, from, to]);
+  const readings = (imei: string, signal: string, from: Date, to: Date, base: number) => {
+    const rows = [];
+    for (let t = from.getTime(); t <= to.getTime(); t += HOUR / 2) {
+      rows.push({
+        tenantId: imei.startsWith('G2') ? 'globex' : 'acme', imei, signal,
+        value: base + 2 * Math.sin((t / HOUR) * 2 * Math.PI / 24), unit: 'u', at: new Date(t),
+      });
+    }
+    return seedReadings(owner, rows);
+  };
+
+  /**
+   * A sensor that died an hour before NOW. GridDB has no delete for a window, so the
+   * fixture takes the tail out of the in-memory containers directly; the catalog months
+   * stay, as they would for a device that simply stopped sending.
+   */
+  const killTail = (imei: string, signal: string) => {
+    const after = NOW.getTime() - HOUR;
+    for (const [name, rows] of memoryGridDb().containers) {
+      for (const at of [...rows.keys()]) {
+        if (at > after && name === containerName({ tenantId: 'acme', imei, signal, sourceTimestamp: new Date(at) })) rows.delete(at);
+      }
+    }
+  };
 
   /**
    * acme G-1: coolant and oil declared (24 h horizon), fuel not. globex G-2: the same class,
@@ -86,8 +106,9 @@ describeDb('forecasting: the pass, the band and the chart', () => {
    */
   beforeEach(async () => {
     rmSync(RECORD, { force: true });
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "forecast_run", "telemetry_reading", "signal_binding_version", "alert_event", "alert_rule",
+      TRUNCATE TABLE "forecast_run", "signal_binding_version", "alert_event", "alert_rule",
         "client_equipment_class_layout", "client_equipment_class", "equipment_profile",
         "equipment_class_sensor_requirement", "equipment_class_profile" CASCADE`);
     await owner.query(`INSERT INTO equipment_class_profile (slug, version, status, name, expected_signals)
@@ -171,7 +192,7 @@ describeDb('forecasting: the pass, the band and the chart', () => {
   });
 
   it('5. one account cannot read another\'s forecasts, residuals or skip records; the ledger holds counts, not machines', async () => {
-    await owner.query(`DELETE FROM telemetry_reading WHERE imei = 'G1-oil_pressure_kpa' AND source_timestamp > $1`, [new Date(NOW.getTime() - HOUR)]);
+    killTail('G1-oil_pressure_kpa', 'oil_pressure_kpa');
     await pass().runPass(NOW);
     const asGlobex = (sql: string) => withTenantId(ds, 'globex', (m) => m.query(sql));
     expect((await asGlobex(`SELECT DISTINCT tenant_id FROM forecast_latest`)).map((r: { tenant_id: string }) => r.tenant_id)).toEqual(['globex']);
@@ -218,7 +239,7 @@ describeDb('forecasting: the pass, the band and the chart', () => {
   });
 
   it('10. a stale signal is skipped and the ledger and skip list say so', async () => {
-    await owner.query(`DELETE FROM telemetry_reading WHERE imei = 'G1-oil_pressure_kpa' AND source_timestamp > $1`, [new Date(NOW.getTime() - HOUR)]);
+    killTail('G1-oil_pressure_kpa', 'oil_pressure_kpa');
     const s = await pass().runPass(NOW);
     expect(s).toMatchObject({ forecast: 2, skipped: 2 });
     expect((await runRow(s.runId)).skipped).toBe(2);
@@ -356,7 +377,7 @@ describeDb('forecasting: the pass, the band and the chart', () => {
     const direct = await withTenantId(ds, 'acme', async (m) => reader.chart(m, 'acme', await profile('acme', 'G-1'), 'coolant_temp_c', NOW));
     expect(direct).toEqual({ readiness: 'ready', data: w.data });
 
-    await owner.query(`DELETE FROM telemetry_reading WHERE imei = 'G1-coolant_temp_c' AND source_timestamp > $1`, [new Date(NOW.getTime() - HOUR)]);
+    killTail('G1-coolant_temp_c', 'coolant_temp_c');
     expect(await widget()).toMatchObject({ readiness: 'blocked', reason: 'stale', data: null });
   });
 
@@ -407,7 +428,7 @@ describeDb('forecasting: the pass, the band and the chart', () => {
   // -------------------------------------------------------------- down path
 
   it(`22. ${MIGRATION} down removes its tables and nothing it did not add; up runs again`, async () => {
-    await owner.query(`DELETE FROM telemetry_reading WHERE imei = 'G1-oil_pressure_kpa' AND source_timestamp > $1`, [new Date(NOW.getTime() - HOUR)]);
+    killTail('G1-oil_pressure_kpa', 'oil_pressure_kpa');
     await pass().runPass(NOW);
     await seedResiduals(1);
     for (const t of ['forecast_model', 'forecast_run', 'forecast_run_skip', 'forecast_input_bucket', 'forecast_latest', 'forecast_residual', 'forecast_daily_sample']) {

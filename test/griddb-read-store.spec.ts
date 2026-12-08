@@ -1,109 +1,164 @@
 import { DataSource, EntityManager } from 'typeorm';
-import { MailService } from '../src/mail/mail.service';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
-import { GriddbMirrorService } from '../src/telemetry/griddb/griddb-mirror.service';
-import { containerName, MirrorReading, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore } from '../src/telemetry/griddb/griddb-store';
-import { canonical, ComparingTelemetryStore, firstDifference } from '../src/telemetry/store/comparing-telemetry-store';
-import { GRIDDB_READ_METHODS, GriddbTelemetryStore } from '../src/telemetry/store/griddb-telemetry-store';
-import { PostgresTelemetryStore } from '../src/telemetry/store/postgres-telemetry-store';
-import { setTelemetryStoreForTests, telemetry, telemetryReadMode } from '../src/telemetry/store/telemetry-store.factory';
-import { TelemetrySegment } from '../src/telemetry/store/telemetry-store';
-import { createAppDataSource, createTestDataSource, describeDb, ensureFixtureMonths, undoMigrationNamed } from './db';
+import { SeriesBackend, SeriesKey, TelemetryWriteStore } from '../src/telemetry/griddb/griddb-store';
+import { BucketAggregate, Reading, TelemetrySegment } from '../src/telemetry/store/telemetry-store';
+import { setTelemetryStoreForTests, telemetry } from '../src/telemetry/store/telemetry-store.factory';
+import { FixtureReading, memoryGridDb, seedReadings } from './support/memory-griddb';
+import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
 
 /**
- * GridDB as the mirror leaves it: every row Postgres holds, in one container per series
- * per month. Filled from `telemetry_reading` itself, so a difference between the two
- * stores below is the read store's arithmetic, never a copy that drifted.
+ * A comparable form: Maps become sorted entries, Dates their milliseconds, and arrays of
+ * rows are sorted, because readings that share a timestamp have no promised order and
+ * the order is not what is being checked.
  */
-class MemoryGridDb implements SeriesBackend {
-  containers = new Map<string, SeriesRow[]>();
-  reads = 0;
-  load(rows: { tenant_id: string; imei: string; signal: string; value: number; unit: string | null; source_timestamp: Date; received_at: Date; source: string }[]) {
-    this.containers.clear();
-    for (const r of rows) {
-      const name = containerName({ tenantId: r.tenant_id, imei: r.imei, signal: r.signal, sourceTimestamp: new Date(r.source_timestamp) });
-      const list = this.containers.get(name) ?? [];
-      list.push({ at: new Date(r.source_timestamp), value: Number(r.value), unit: r.unit, receivedAt: new Date(r.received_at), source: r.source });
-      this.containers.set(name, list.sort((a, b) => a.at.getTime() - b.at.getTime()));
+function canonical(v: unknown): unknown {
+  if (v instanceof Date) return v.getTime();
+  if (v instanceof Map) return [...v.entries()].map(([k, x]) => [k, canonical(x)]).sort((a, b) => cmp(a[0], b[0]));
+  if (Array.isArray(v)) {
+    const items = v.map(canonical);
+    return items.every((x) => x !== null && typeof x === 'object' && !Array.isArray(x))
+      ? items.sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b)))
+      : items;
+  }
+  if (v && typeof v === 'object') {
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => cmp(a, b)).map(([k, x]) => [k, canonical(x)]));
+  }
+  return v;
+}
+const cmp = (a: unknown, b: unknown) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0);
+
+/** Null when equal. Numbers within a relative 1e-9: a sum taken in another order differs in the last bits. */
+function firstDifference(a: unknown, b: unknown, path = '$'): string | null {
+  if (typeof a === 'number' && typeof b === 'number') {
+    return a === b || Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b)) ? null : `${path}: ${a} vs ${b}`;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return `${path}: ${a.length} items vs ${b.length}`;
+    for (let i = 0; i < a.length; i++) {
+      const d = firstDifference(a[i], b[i], `${path}[${i}]`);
+      if (d) return d;
     }
+    return null;
   }
-  private rows(key: SeriesKey, month: Date) {
-    this.reads++;
-    return this.containers.get(containerName({ ...key, sourceTimestamp: month })) ?? [];
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    for (const k of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+      const d = firstDifference((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], `${path}.${k}`);
+      if (d) return d;
+    }
+    return null;
   }
-  async window(key: SeriesKey, month: Date, from: Date, to: Date) {
-    return this.rows(key, month).filter((r) => r.at >= from && r.at <= to);
-  }
-  async newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date) {
-    return this.rows(key, month).filter((r) => r.at >= notBefore && r.at <= notAfter).pop() ?? null;
-  }
+  return a === b ? null : `${path}: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`;
 }
 
 /**
- * The GridDB read store against the Postgres store it replaces (D65, task QGDB3-read).
+ * The GridDB read store's window, bucket and segment reads (D65, task QGDB3-read).
  *
- * Every method the GridDB store answers is asked the same question of both stores, over
- * the same readings, through the same tenant session, and the answers must be equal.
+ * These were proved equal to the Postgres store's SQL while both existed. That store is
+ * gone with `telemetry_reading`, so each answer is now held to what the SQL defined,
+ * worked out here from the fixture by those definitions: inclusive window bounds, a
+ * segment valid over `[from, to)`, `to_timestamp(floor(epoch / b) * b)` buckets with
+ * first and last by reading time, and a reading counted once per segment that holds it
+ * (the join counted overlaps twice). The edges are spelled out as literals beside them,
+ * so a mistake shared by the store and the definition below still has to get past a
+ * number someone counted.
+ *
  * The readings are laid out to catch the edges the SQL draws: a window bound landing
  * exactly on a reading, a window crossing a month (two containers), a segment ending
- * exactly on a reading (exclusive), two segments overlapping (the join counts a reading
- * twice), and a bucket edge.
+ * exactly on a reading, two segments overlapping, and a bucket edge.
  */
 describeDb('griddb read store', () => {
   let owner: DataSource;
   let app: DataSource;
   const ACME = 'acme';
   const GLOBEX = 'globex';
-  const pg = new PostgresTelemetryStore();
-  const gd = new MemoryGridDb();
-  const griddb = new GriddbTelemetryStore(gd, pg);
 
   // The first of this month, so the readings straddle last month and this one.
   const MONTH = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
   const at = (minutes: number) => new Date(MONTH.getTime() + minutes * 60_000);
 
-  const insert = (rows: { tenant: string; imei: string; signal: string; value: number; at: Date; unit?: string }[]) =>
-    runTenantSpanning(app, 'test ingest', async (m) => {
-      for (const r of rows) {
-        await m.query(
-          `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-           VALUES ($1, $2, $3, $4, $5, $6, $6, 'live') ON CONFLICT DO NOTHING`,
-          [r.tenant, r.imei, r.signal, r.value, r.unit ?? null, r.at],
-        );
+  const fixture: FixtureReading[] = [];
+  // Two loggers, three signals, a reading every 7 minutes from 3 h before the month
+  // to 3 h after it, values that are not round so sums are not exact. IMEI-B reports
+  // 3 minutes after IMEI-A, so two devices' readings of one signal never share an
+  // instant and a bucket's first and last are facts, not a choice between ties.
+  for (const [d, imei] of ['IMEI-A', 'IMEI-B'].entries()) {
+    for (const [i, signal] of ['vib_x', 'temp', 'current'].entries()) {
+      for (let t = -180; t <= 180; t += 7) {
+        fixture.push({ tenantId: ACME, imei, signal, value: Math.sin(t + i) * 10 + i / 3 + d / 10, at: at(t + 3 * d), unit: 'u' });
       }
+    }
+  }
+  // Another account's logger: same signal names, never visible to ACME.
+  for (let t = -180; t <= 180; t += 7) fixture.push({ tenantId: GLOBEX, imei: 'IMEI-G', signal: 'vib_x', value: 999, at: at(t) });
+
+  // ------------------------------------------------- what the SQL defined, over the fixture
+
+  const acme = (imeis: string[], signals: string[]) =>
+    fixture.filter((r) => r.tenantId === ACME && imeis.includes(r.imei) && signals.includes(r.signal));
+  const inside = (from: Date, to: Date) => (r: FixtureReading) => r.at >= from && r.at <= to;
+  const bySignal = <V>(rows: FixtureReading[], as: (list: FixtureReading[]) => V): Map<string, V> => {
+    const out = new Map<string, FixtureReading[]>();
+    for (const r of [...rows].sort((a, b) => a.at.getTime() - b.at.getTime())) out.set(r.signal, [...(out.get(r.signal) ?? []), r]);
+    return new Map([...out].map(([s, list]) => [s, as(list)]));
+  };
+  const readings = (list: FixtureReading[]): Reading[] => list.map((r) => ({ at: r.at, value: r.value }));
+  const buckets = (seconds: number) => (list: FixtureReading[]): BucketAggregate[] => {
+    const by = new Map<number, FixtureReading[]>();
+    for (const r of list) {
+      const b = Math.floor(r.at.getTime() / 1000 / seconds) * seconds * 1000;
+      by.set(b, [...(by.get(b) ?? []), r]);
+    }
+    return [...by].sort((a, b) => a[0] - b[0]).map(([b, rs]) => {
+      const values = rs.map((r) => r.value);
+      const sum = values.reduce((a, v) => a + v, 0);
+      return {
+        bucket: new Date(b), avg: sum / values.length, min: Math.min(...values), max: Math.max(...values),
+        sum, count: values.length, first: rs[0].value, last: rs[rs.length - 1].value,
+      };
     });
+  };
+  /** SEGMENTS_JOIN: each segment's readings inside the window, once per segment that holds them. */
+  const segmentRows = (segs: TelemetrySegment[], from: Date, to: Date) => segs.flatMap((s) => fixture.filter((r) =>
+    r.tenantId === ACME && r.imei === s.imei && r.signal === s.signal
+    && r.at >= s.from && (!s.to || r.at < s.to) && r.at >= from && r.at <= to));
+  const expected = {
+    read: (imeis: string[], signals: string[], from: Date, to: Date) =>
+      bySignal(acme(imeis, signals).filter(inside(from, to)), readings),
+    readBucketed: (imeis: string[], signals: string[], seconds: number, from: Date, to: Date) =>
+      bySignal(acme(imeis, signals).filter(inside(from, to)), buckets(seconds)),
+    readSegments: (segs: TelemetrySegment[], from: Date, to: Date) => bySignal(segmentRows(segs, from, to), readings),
+    readBucketedSegments: (segs: TelemetrySegment[], seconds: number, from: Date, to: Date) =>
+      bySignal(segmentRows(segs, from, to), buckets(seconds)),
+    readSegmentRows: (segs: TelemetrySegment[], from: Date, to: Date) => segmentRows(segs, from, to)
+      .map((r) => ({ imei: r.imei, signal: r.signal, value: r.value, unit: r.unit ?? null, at: r.at })),
+    /** LATEST_QUERY: newest inside each segment, after the earliest binding, at or before `moment`. */
+    latestPerSignalInSegments: (segs: TelemetrySegment[], moment: Date) => {
+      const floor = Math.min(...segs.map((s) => s.from.getTime()));
+      const out = new Map<string, Date>();
+      for (const s of segs) {
+        for (const r of segmentRows([s], new Date(floor), moment)) {
+          if (!out.has(s.signal) || r.at > out.get(s.signal)!) out.set(s.signal, r.at);
+        }
+      }
+      return out;
+    },
+    latestPerSignal: (imeis: string[], signals: string[]) =>
+      bySignal(acme(imeis, signals), (list) => list[list.length - 1].at),
+  };
+
   const asTenant = <R>(tenant: string, fn: (m: EntityManager) => Promise<R>) => withTenantId(app, tenant, fn);
-  const both = async <R>(tenant: string, call: (store: PostgresTelemetryStore | GriddbTelemetryStore, m: EntityManager) => Promise<R>) =>
-    asTenant(tenant, async (m) => [await call(pg, m), await call(griddb, m)] as const);
-  const expectSame = (want: unknown, got: unknown) => expect(firstDifference(canonical(want), canonical(got))).toBeNull();
+  const expectAnswer = (got: unknown, want: unknown) => expect(firstDifference(canonical(got), canonical(want))).toBeNull();
+  const size = (m: Map<string, unknown[]>) => [...m.values()].reduce((a, l) => a + l.length, 0);
 
   beforeAll(async () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await ensureFixtureMonths(owner, at(-24 * 60 * 3), at(24 * 60 * 3));
     for (const t of [ACME, GLOBEX]) await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ($1, $1)`, [t]);
     app = await createAppDataSource();
-
-    const rows: Parameters<typeof insert>[0] = [];
-    // Two loggers, three signals, a reading every 7 minutes from 3 h before the month
-    // to 3 h after it, values that are not round so sums are not exact. IMEI-B reports
-    // 3 minutes after IMEI-A: two devices' readings of one signal at one instant come
-    // back from Postgres in no promised order, so a bucket's first or last between them
-    // is not a fact either store could be held to.
-    for (const [d, imei] of ['IMEI-A', 'IMEI-B'].entries()) {
-      for (const [i, signal] of ['vib_x', 'temp', 'current'].entries()) {
-        for (let t = -180; t <= 180; t += 7) {
-          rows.push({ tenant: ACME, imei, signal, value: Math.sin(t + i) * 10 + i / 3 + d / 10, at: at(t + 3 * d), unit: 'u' });
-        }
-      }
-    }
-    // Another account's logger: same signal names, never visible to ACME.
-    for (let t = -180; t <= 180; t += 7) rows.push({ tenant: GLOBEX, imei: 'IMEI-G', signal: 'vib_x', value: 999, at: at(t) });
-    await insert(rows);
-    gd.load(await runTenantSpanning(app, 'test copy', (m) => m.query(`SELECT * FROM telemetry_reading`)));
-    // GridDB now holds everything Postgres does, so the repair that lists it is exact.
-    await owner.query(`SELECT telemetry_series_rebuild()`);
+    // Through the writers' own path, so the catalog the reads start from is the one
+    // production writes, not one assembled for the test.
+    expect(await seedReadings(app, fixture)).toBe(fixture.length);
   }, 60_000);
 
   afterAll(async () => {
@@ -114,24 +169,43 @@ describeDb('griddb read store', () => {
   const IMEIS = ['IMEI-A', 'IMEI-B'];
   const SIGNALS = ['vib_x', 'temp', 'current', 'never_sent'];
   // Readings are at t = -180 + 7k minutes: -173 and 170 are reading times.
-  const windows: [string, Date, Date][] = [
-    ['inside last month', at(-170), at(-20)],
-    ['across the month boundary', at(-60), at(60)],
-    ['bounds landing exactly on readings', at(-173), at(170)],
-    ['a single instant', at(-5), at(-5)],
-    ['nothing inside', at(500), at(600)],
+  const windows: [string, Date, Date, number][] = [
+    // The last column is how many readings the window holds across both loggers and all
+    // three signals, counted by hand: it keeps the definition above honest.
+    ['inside last month', at(-170), at(-20), 2 * 3 * 21 + 3],
+    ['across the month boundary', at(-60), at(60), 2 * 3 * 17],
+    ['bounds landing exactly on readings', at(-173), at(170), 3 * (50 + 49)],
+    // -5 is one of IMEI-A's reading times.
+    ['a single instant', at(-5), at(-5), 3],
+    ['nothing inside', at(500), at(600), 0],
   ];
 
-  describe.each(windows)('a window %s', (_, from, to) => {
-    it('read: the same readings, signal by signal', async () => {
-      const [want, got] = await both(ACME, (s, m) => s.read(m, ACME, IMEIS, SIGNALS, from, to));
-      expectSame(want, got);
+  describe.each(windows)('a window %s', (_, from, to, count) => {
+    it('read: the readings inside it, bounds included, signal by signal', async () => {
+      const got = await asTenant(ACME, (m) => telemetry.read(m, ACME, IMEIS, SIGNALS, from, to));
+      expectAnswer(got, expected.read(IMEIS, SIGNALS, from, to));
+      expect(size(got)).toBe(count);
+      expect(got.has('never_sent')).toBe(false);
     });
 
-    it.each([60, 300, 3600])('readBucketed by %i s: the same buckets and all seven aggregates', async (bucket) => {
-      const [want, got] = await both(ACME, (s, m) => s.readBucketed(m, ACME, IMEIS, SIGNALS, bucket, from, to));
-      expectSame(want, got);
+    it.each([60, 300, 3600])('readBucketed by %i s: the buckets and all seven aggregates', async (bucket) => {
+      const got = await asTenant(ACME, (m) => telemetry.readBucketed(m, ACME, IMEIS, SIGNALS, bucket, from, to));
+      expectAnswer(got, expected.readBucketed(IMEIS, SIGNALS, bucket, from, to));
+      expect([...got.values()].flat().reduce((a, b) => a + b.count, 0)).toBe(count);
     });
+  });
+
+  it('a window landing exactly on readings keeps both of them', async () => {
+    const got = await asTenant(ACME, (m) => telemetry.read(m, ACME, ['IMEI-A'], ['vib_x'], at(-173), at(170)));
+    const times = got.get('vib_x')!.map((r) => r.at.getTime());
+    expect(times[0]).toBe(at(-173).getTime());
+    expect(times[times.length - 1]).toBe(at(170).getTime());
+  });
+
+  it('an hour bucket starts on the hour, and holds what fell inside it', async () => {
+    const got = await asTenant(ACME, (m) => telemetry.readBucketed(m, ACME, ['IMEI-A'], ['vib_x'], 3600, at(-60), at(60)));
+    // IMEI-A's readings at -54 ... -5 fall in the hour before the month, 2 ... 58 in the first.
+    expect(got.get('vib_x')!.map((b) => [b.bucket.getTime(), b.count])).toEqual([[at(-60).getTime(), 8], [at(0).getTime(), 9]]);
   });
 
   const segments: TelemetrySegment[] = [
@@ -148,55 +222,97 @@ describeDb('griddb read store', () => {
 
   describe.each(windows)('segments, a window %s', (_, from, to) => {
     it('readSegments', async () => {
-      const [want, got] = await both(ACME, (s, m) => s.readSegments(m, ACME, segments, from, to));
-      expectSame(want, got);
+      const got = await asTenant(ACME, (m) => telemetry.readSegments(m, ACME, segments, from, to));
+      expectAnswer(got, expected.readSegments(segments, from, to));
     });
     it('readBucketedSegments', async () => {
-      const [want, got] = await both(ACME, (s, m) => s.readBucketedSegments(m, ACME, segments, 300, from, to));
-      expectSame(want, got);
+      const got = await asTenant(ACME, (m) => telemetry.readBucketedSegments(m, ACME, segments, 300, from, to));
+      expectAnswer(got, expected.readBucketedSegments(segments, 300, from, to));
     });
     it('readSegmentRows', async () => {
-      const [want, got] = await both(ACME, (s, m) => s.readSegmentRows(m, ACME, segments, from, to));
-      expectSame(want, got);
+      const got = await asTenant(ACME, (m) => telemetry.readSegmentRows(m, ACME, segments, from, to));
+      expectAnswer(got, expected.readSegmentRows(segments, from, to));
     });
+  });
+
+  it('a segment excludes the reading on its end, and an overlap counts a reading twice', async () => {
+    const got = await asTenant(ACME, (m) => telemetry.readSegments(m, ACME, segments, at(-60), at(60)));
+    const vib = got.get('vib_x')!.map((r) => r.at.getTime());
+    // IMEI-A's reading at t = 2 is the closed segment's end: out. IMEI-B's tenure starts there.
+    expect(vib).not.toContain(at(2).getTime());
+    expect(vib).toContain(at(-5).getTime());
+    expect(vib).toContain(at(5).getTime());
+    // temp at t = -26 is inside both of IMEI-A's temp segments; at -54 only the first.
+    const temp = got.get('temp')!.map((r) => r.at.getTime());
+    expect(temp.filter((t) => t === at(-26).getTime())).toHaveLength(2);
+    expect(temp.filter((t) => t === at(-54).getTime())).toHaveLength(1);
+    expect(got.has('never_sent')).toBe(false);
   });
 
   it.each([at(-200), at(-100), at(1), at(2), at(3), at(500)])('latestPerSignalInSegments at %s', async (moment) => {
-    const [want, got] = await both(ACME, (s, m) => s.latestPerSignalInSegments(m, ACME, segments, moment));
-    expectSame(want, got);
+    const got = await asTenant(ACME, (m) => telemetry.latestPerSignalInSegments(m, ACME, segments, moment));
+    expectAnswer(got, expected.latestPerSignalInSegments(segments, moment));
+  });
+
+  it('latestPerSignalInSegments: nothing before the first binding, and the closed segment stops short of its end', async () => {
+    expect((await asTenant(ACME, (m) => telemetry.latestPerSignalInSegments(m, ACME, segments, at(-200)))).size).toBe(0);
+    const atTwo = await asTenant(ACME, (m) => telemetry.latestPerSignalInSegments(m, ACME, segments, at(2)));
+    // IMEI-A's reading at 2 is outside its segment, and IMEI-B's first is at 5: -5 is the newest.
+    expect(atTwo.get('vib_x')!.getTime()).toBe(at(-5).getTime());
   });
 
   it('latestPerSignal: the newest reading per signal, however far back', async () => {
-    const [want, got] = await both(ACME, (s, m) => s.latestPerSignal(m, ACME, IMEIS, SIGNALS));
-    expectSame(want, got);
-    expect((want as Map<string, Date>).size).toBe(3);
+    const got = await asTenant(ACME, (m) => telemetry.latestPerSignal(m, ACME, IMEIS, SIGNALS));
+    expectAnswer(got, expected.latestPerSignal(IMEIS, SIGNALS));
+    expect(got.size).toBe(3);
+    // IMEI-B's last reading, at 177 + 3.
+    expect(got.get('vib_x')!.getTime()).toBe(at(180).getTime());
   });
 
   it("another account's session gets nothing for ACME's loggers, though GridDB holds them", async () => {
     // GridDB has no row policy: the catalog, read through GLOBEX's session, is what refuses.
-    const got = await asTenant(GLOBEX, (m) => griddb.read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)));
+    const got = await asTenant(GLOBEX, (m) => telemetry.read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)));
     expect(got.size).toBe(0);
-    const latest = await asTenant(GLOBEX, (m) => griddb.latestPerSignal(m, ACME, IMEIS, SIGNALS));
+    const latest = await asTenant(GLOBEX, (m) => telemetry.latestPerSignal(m, ACME, IMEIS, SIGNALS));
     expect(latest.size).toBe(0);
     // And GLOBEX's own logger is visible to GLOBEX.
-    const own = await asTenant(GLOBEX, (m) => griddb.read(m, GLOBEX, ['IMEI-G'], ['vib_x'], at(-60), at(60)));
+    const own = await asTenant(GLOBEX, (m) => telemetry.read(m, GLOBEX, ['IMEI-G'], ['vib_x'], at(-60), at(60)));
     expect(own.get('vib_x')?.length).toBeGreaterThan(0);
   });
 
   it('reads only the containers the catalog names: a window inside one month opens one per series', async () => {
-    const before = gd.reads;
-    await asTenant(ACME, (m) => griddb.read(m, ACME, ['IMEI-A'], ['vib_x'], at(10), at(60)));
-    expect(gd.reads - before).toBe(1);
+    const window = jest.spyOn(memoryGridDb(), 'window');
+    try {
+      await asTenant(ACME, (m) => telemetry.read(m, ACME, ['IMEI-A'], ['vib_x'], at(10), at(60)));
+      expect(window).toHaveBeenCalledTimes(1);
+    } finally {
+      window.mockRestore();
+    }
+  });
+
+  it('serves from whatever GridDB is installed, through the handle every reader holds', async () => {
+    const gd = memoryGridDb();
+    // A GridDB that answers every window with -1: what `telemetry` returns must be its answer.
+    const lying: SeriesBackend & TelemetryWriteStore = {
+      ping: () => gd.ping(),
+      write: (r) => gd.write(r),
+      window: async (key: SeriesKey, month: Date, from: Date, to: Date) =>
+        (await gd.window(key, month, from, to)).map((r) => ({ ...r, value: -1 })),
+      newest: (key, month, a, b) => gd.newest(key, month, a, b),
+    };
+    setTelemetryStoreForTests(lying);
+    try {
+      const got = await asTenant(ACME, (m) => telemetry.read(m, ACME, ['IMEI-A'], ['vib_x'], at(10), at(60)));
+      expect(got.get('vib_x')!.length).toBeGreaterThan(0);
+      expect(got.get('vib_x')!.every((r) => r.value === -1)).toBe(true);
+    } finally {
+      setTelemetryStoreForTests(gd);
+    }
   });
 
   describe('the series catalog', () => {
     const catalog = () => runTenantSpanning(app, 'test catalog', (m) => m.query(
       `SELECT tenant_id, imei, signal, month, first_at, last_at, last_received_at FROM telemetry_series_month ORDER BY 1, 2, 3, 4`));
-    class Sink implements TelemetryWriteStore {
-      async ping() {}
-      async write(r: MirrorReading[]) { return r.length; }
-    }
-    const mirror = () => new GriddbMirrorService(app, { send: async () => true } as unknown as MailService, new Sink());
 
     it('holds one row per series per month, with its first and last reading', async () => {
       const rows = await catalog();
@@ -208,141 +324,44 @@ describeDb('griddb read store', () => {
       expect(new Date(a.last_at).getTime()).toBe(at(177).getTime());
     });
 
-    it('is written by the mirror as it writes GridDB, revisions included', async () => {
-      await owner.query(`UPDATE griddb_mirror_state SET heartbeat_at = now() WHERE id = 1`);
+    it('is written by the writers as they write GridDB, revisions included', async () => {
       const first = at(300);
       const revised = new Date(first.getTime() + 3_600_000);
-      const write = (value: number, receivedAt: Date) => runTenantSpanning(app, 'test motor', (m) => m.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-         VALUES ($1, 'IMEI-M', 'motor_starts', $2, 'starts', $3, $4, 'live')
-         ON CONFLICT (imei, signal, source_timestamp) DO UPDATE SET value = EXCLUDED.value, received_at = EXCLUDED.received_at`,
-        [ACME, value, first, receivedAt]));
+      const write = (value: number, receivedAt: Date) => runTenantSpanning(app, 'test motor', (m) => telemetry.upsertMinutes(m, [{
+        tenantId: ACME, imei: 'IMEI-M', signal: 'motor_starts', value, unit: 'starts', at: first, receivedAt, source: 'live',
+      }]));
       await write(1, first);
-      await mirror().pass();
       let row = (await catalog()).find((r: { imei: string }) => r.imei === 'IMEI-M');
       expect(new Date(row.last_received_at).getTime()).toBe(first.getTime());
       await write(2, revised);
-      await mirror().pass();
       row = (await catalog()).find((r: { imei: string }) => r.imei === 'IMEI-M');
       expect(new Date(row.last_received_at).getTime()).toBe(revised.getTime());
     });
 
-    it('two mirror passes fired together both settle, and the rows cover both', async () => {
-      await owner.query(`UPDATE griddb_mirror_state SET heartbeat_at = now() WHERE id = 1`);
-      await insert([
-        { tenant: ACME, imei: 'IMEI-C', signal: 'vib_x', value: 1, at: at(-1) }, { tenant: ACME, imei: 'IMEI-C', signal: 'temp', value: 1, at: at(-1) },
-        { tenant: ACME, imei: 'IMEI-C', signal: 'temp', value: 2, at: at(5) }, { tenant: ACME, imei: 'IMEI-C', signal: 'vib_x', value: 2, at: at(5) },
+    it('two writers fired together both settle, and the rows cover both', async () => {
+      const r = (signal: string, value: number, minute: number) => ({ tenantId: ACME, imei: 'IMEI-C', signal, value, at: at(minute) });
+      const results = await Promise.allSettled([
+        seedReadings(app, [r('vib_x', 1, -1), r('temp', 1, -1), r('temp', 2, 5)]),
+        seedReadings(app, [r('temp', 2, 5), r('vib_x', 2, 5), r('vib_x', 1, -1)]),
       ]);
-      const results = await Promise.allSettled([mirror().pass(new Date(), 2), mirror().pass(new Date(), 2)]);
-      expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
+      expect(results.map((x) => x.status)).toEqual(['fulfilled', 'fulfilled']);
       // -1 is last month, 5 is this month: two months per signal.
-      expect((await catalog()).filter((r: { imei: string }) => r.imei === 'IMEI-C')).toHaveLength(4);
+      expect((await catalog()).filter((x: { imei: string }) => x.imei === 'IMEI-C')).toHaveLength(4);
+      // Each reading was stored once, whichever writer got there first.
+      expect(memoryGridDb().all(ACME).filter((x) => x.imei === 'IMEI-C')).toHaveLength(4);
     });
 
-    it('refuses a write from a tenant session, and the rebuild from the application role', async () => {
+    it('refuses a write from a tenant session', async () => {
       await expect(asTenant(ACME, (m) => m.query(
         `INSERT INTO telemetry_series_month (tenant_id, imei, signal, month, first_at, last_at, last_received_at)
          VALUES ($1, 'FAKE', 'vib_x', $2::date, $3, $3, $3)`, [ACME, MONTH, MONTH]))).rejects.toThrow(/row-level security/);
-      await expect(runTenantSpanning(app, 'test rebuild', (m) => m.query(`SELECT telemetry_series_rebuild()`)))
-        .rejects.toThrow(/permission denied/);
-    });
-
-    it('telemetry_series_rebuild restores what the mirror kept', async () => {
-      const kept = await catalog();
-      await owner.query(`TRUNCATE telemetry_series_month`);
-      const [{ n }] = await owner.query(`SELECT telemetry_series_rebuild() AS n`);
-      expect(Number(n)).toBe(kept.length);
-      expect(await catalog()).toEqual(kept);
     });
   });
 
-  describe('compare mode', () => {
-    /** A clock well after every fixture reading, so every window is settled. */
-    const LATER = () => at(10_000);
-    class WrongBy extends MemoryGridDb {
-      constructor(private readonly by: number, src: MemoryGridDb) { super(); this.containers = src.containers; }
-      async window(key: SeriesKey, month: Date, from: Date, to: Date) {
-        return (await super.window(key, month, from, to)).map((r) => ({ ...r, value: r.value + this.by }));
-      }
-    }
-
-    it("returns Postgres's answer and counts GridDB's agreement", async () => {
-      const cmp = new ComparingTelemetryStore(pg, griddb, GRIDDB_READ_METHODS, LATER);
-      const store = cmp.asStore();
-      const [want, got] = await asTenant(ACME, async (m) => [
-        await pg.read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)), await store.read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)),
-      ]);
-      expect(got).toEqual(want);
-      expect(cmp.tally.get('read')).toEqual({ same: 1, differ: 0, failed: 0, unsettled: 0 });
-    });
-
-    it('counts a GridDB that answers differently, and still returns Postgres', async () => {
-      const cmp = new ComparingTelemetryStore(pg, new GriddbTelemetryStore(new WrongBy(0.5, gd), pg), GRIDDB_READ_METHODS, LATER);
-      const store = cmp.asStore();
-      const [want, got] = await asTenant(ACME, async (m) => [
-        await pg.read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)), await store.read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)),
-      ]);
-      expect(got).toEqual(want);
-      expect(cmp.tally.get('read')).toEqual({ same: 0, differ: 1, failed: 0, unsettled: 0 });
-    });
-
-    it('counts a GridDB that is down, and still returns Postgres', async () => {
-      const down: SeriesBackend = { window: async () => { throw new Error('connection refused'); }, newest: async () => null };
-      const cmp = new ComparingTelemetryStore(pg, new GriddbTelemetryStore(down, pg), GRIDDB_READ_METHODS, LATER);
-      const got = await asTenant(ACME, (m) => cmp.asStore().read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)));
-      expect(got.size).toBe(3);
-      expect(cmp.tally.get('read')).toEqual({ same: 0, differ: 0, failed: 1, unsettled: 0 });
-    });
-
-    it('compares a live window over its settled part only, and skips one wholly inside the last two minutes', async () => {
-      // The clock stands 60 minutes into the month: [-60, 60] reaches into the unsettled two minutes.
-      const cmp = new ComparingTelemetryStore(pg, griddb, GRIDDB_READ_METHODS, () => at(60));
-      await asTenant(ACME, (m) => cmp.asStore().read(m, ACME, IMEIS, SIGNALS, at(-60), at(60)));
-      await asTenant(ACME, (m) => cmp.asStore().read(m, ACME, IMEIS, SIGNALS, at(59), at(60)));
-      expect(cmp.tally.get('read')).toEqual({ same: 1, differ: 0, failed: 0, unsettled: 1 });
-    });
-
-    it('does not compare a method GridDB passes to Postgres', async () => {
-      // Every read is GridDB's now (QGDB3-read, second half); the writes are what passes.
-      const cmp = new ComparingTelemetryStore(pg, griddb, GRIDDB_READ_METHODS, LATER);
-      await runTenantSpanning(app, 'test twin write', (m) => cmp.asStore().insertTwinReading(m, ACME, 'IMEI-W', 'vib_x', 1, null, at(10_000)));
-      expect(cmp.tally.size).toBe(0);
-    });
-  });
-
-  describe('choosing the store', () => {
-    afterEach(() => setTelemetryStoreForTests({}, null));
-
-    it('reads Postgres by default, and on anything it does not recognise', () => {
-      setTelemetryStoreForTests({}, null);
-      expect(telemetryReadMode()).toBe('postgres');
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'gridb' }, null);
-      expect(telemetryReadMode()).toBe('postgres');
-    });
-
-    it('reads Postgres when a GridDB mode is asked for without the connection', () => {
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'griddb' }, null);
-      expect(telemetryReadMode()).toBe('postgres');
-    });
-
-    it('serves from GridDB in griddb mode, through the handle every reader holds', async () => {
-      const wrong = new (class extends MemoryGridDb {
-        async window(key: SeriesKey, month: Date, from: Date, to: Date) {
-          return (await super.window(key, month, from, to)).map((r) => ({ ...r, value: -1 }));
-        }
-      })();
-      wrong.containers = gd.containers;
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'griddb' }, wrong);
-      expect(telemetryReadMode()).toBe('griddb');
-      const got = await asTenant(ACME, (m) => telemetry.read(m, ACME, ['IMEI-A'], ['vib_x'], at(10), at(60)));
-      expect(got.get('vib_x')!.every((r) => r.value === -1)).toBe(true);
-    });
-  });
-
-  it('down path: TelemetrySeriesCatalog1767000000000 removes the catalog and its triggers, and ingest still works', async () => {
+  // Last: it takes the catalog away and brings back an empty one.
+  it('down path: TelemetrySeriesCatalog1767000000000 removes the catalog', async () => {
     await undoMigrationNamed(owner, 'TelemetrySeriesCatalog1767000000000');
     await expect(owner.query(`SELECT 1 FROM telemetry_series_month`)).rejects.toThrow(/does not exist/);
-    await insert([{ tenant: ACME, imei: 'IMEI-Z', signal: 'vib_x', value: 1, at: at(30) }]);
     await owner.runMigrations({ transaction: 'all' });
-  });
+  }, 60_000);
 });

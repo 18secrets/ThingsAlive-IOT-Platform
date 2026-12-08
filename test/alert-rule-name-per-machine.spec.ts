@@ -6,6 +6,7 @@ import { AlertService, RuleInput } from '../src/alert/services/alert.service';
 import { WorkflowSpec } from '../src/workflow/workflow-spec';
 import { WorkflowService } from '../src/workflow/workflow.service';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 jest.setTimeout(60_000);
 
@@ -59,8 +60,6 @@ describeDb('one enabled alert rule of a name per machine', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    const month = new Date(); month.setUTCDate(1);
-    await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [month.toISOString().slice(0, 10)]);
     ds = await createAppDataSource();
     alerts = new AlertService(ds);
     workflows = new WorkflowService(ds);
@@ -69,7 +68,8 @@ describeDb('one enabled alert rule of a name per machine', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE TABLE "alert_event", "alert_rule", "workflow_layout", "workflow_version", "workflow_definition", "client_equipment_class", "equipment_profile", "signal_binding_version", "telemetry_reading" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE TABLE "alert_event", "alert_rule", "workflow_layout", "workflow_version", "workflow_definition", "client_equipment_class", "equipment_profile", "signal_binding_version" CASCADE`);
     await owner.query(
       `INSERT INTO client_equipment_class (tenant_id, slug, name, expected_signals) VALUES ('acme', 'genset', 'Genset', $1::jsonb)`,
       [JSON.stringify([{ signal: COOLANT, unit: 'degC', required: true }])],
@@ -86,10 +86,7 @@ describeDb('one enabled alert rule of a name per machine', () => {
          VALUES ('acme', 'ta-2.0', $1, $2, $2, '', 'physical', $3, 'ch1', 'degC', '2026-01-01', NULL, true, 'active', 'manual', 'u', '2026-01-01')`,
         [ext, COOLANT, imei],
       );
-      await owner.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-           VALUES ('acme', $1, $2, 90, $3, $3, 'live')`, [imei, COOLANT, new Date(Date.now() - 60_000)],
-      );
+      await seedReadings(owner, [{ tenantId: 'acme', imei, signal: COOLANT, value: 90, at: new Date(Date.now() - 60_000) }]);
     }
   });
 

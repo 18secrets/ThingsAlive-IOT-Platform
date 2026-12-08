@@ -14,6 +14,7 @@ import { PageService } from '../src/page/page.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const SS = 'iot-platform-1';
 const CLASS = 'dg';
@@ -57,8 +58,9 @@ describeDb('status and data only after a device is mapped to its machine', () =>
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "telemetry_reading", "device_link_health", "device_projection", "device_inventory",
+      TRUNCATE TABLE "device_link_health", "device_projection", "device_inventory",
         "client_equipment_class_layout", "client_formula", "client_equipment_class", "equipment_profile",
         "equipment_class_sensor_requirement", "equipment_class_profile"
       RESTART IDENTITY CASCADE`);
@@ -84,9 +86,8 @@ describeDb('status and data only after a device is mapped to its machine', () =>
       sourceSystem: SS, externalId: `dev-${imei}`, tenantId: 'acme', payload: {}, sourceUpdatedAt: null,
       syncedAt: NOW, checksum: 'c', status, imei, equipmentExternalId: externalId, name: null,
     }));
-  const reading = (imei: string, at: Date) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       VALUES ('acme', $1, $2, 80, $3, $4, $4, 'test')`, [imei, SIGNAL, UNIT, at]);
+  const reading = (imei: string, at: Date) =>
+    seedReadings(owner, [{ tenantId: 'acme', imei, signal: SIGNAL, value: 80, unit: UNIT, at, source: 'test' }]);
   const linkVerdict = (imei: string, externalId: string) => owner.query(
     `INSERT INTO device_link_health
        (tenant_id, imei, source_system, external_id, local_date, window_start, window_end, state, detail)

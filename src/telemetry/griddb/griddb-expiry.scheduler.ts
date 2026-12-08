@@ -1,12 +1,12 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { DEFAULT_TICK_SECONDS } from '../archive/telemetry-archive.scheduler';
 import { GriddbExpiryService } from './griddb-expiry.service';
 
+export const DEFAULT_TICK_SECONDS = 86_400;
+
 /**
- * GridDB's daily expiry pass, beside Postgres's archive pass and behind the same switch,
- * TELEMETRY_ARCHIVE_ENABLED: D14 is one retention rule, and turning it on for one store
- * and not the other would leave the two holding different months without anyone
- * having chosen that.
+ * GridDB's daily expiry pass, D14's retention, behind TELEMETRY_ARCHIVE_ENABLED: the
+ * switch Postgres's archive pass had, kept so the setting already on a service still
+ * means what it meant.
  */
 @Injectable()
 export class GriddbExpiryScheduler implements OnModuleInit, OnModuleDestroy {

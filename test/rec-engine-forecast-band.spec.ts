@@ -13,6 +13,7 @@ import { PageService } from '../src/page/page.service';
 import { ENGINE_VERSION, RecEngineService } from '../src/rec-engine/rec-engine.service';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -63,9 +64,14 @@ describeDb('rec engine: a forecast band breach is a fault, as an open alert is',
 
   const fixture = (fn: (m: EntityManager) => Promise<unknown>) => runTenantSpanning(owner, 'test fixture', fn);
 
+  /** Each signal's one reading, `agoMs` before NOW (three minutes unless named). */
+  const lastReadings = (agoMs: Record<string, number> = {}) => seedReadings(owner, SIGNALS.map((s) => (
+    { tenantId: 'acme', imei: 'imei-1', signal: s, value: 50, unit: 'u', at: new Date(NOW.getTime() - (agoMs[s] ?? 3 * 60_000)) })));
+
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "rec_evidence_bundle", "telemetry_reading", "signal_binding_version", "forecast_run",
+      TRUNCATE TABLE "rec_evidence_bundle", "signal_binding_version", "forecast_run",
         "client_equipment_class_layout", "client_equipment_class_recommendation", "client_equipment_class_failure_mode",
         "client_equipment_class", "equipment_profile", "equipment_class_sensor_requirement", "equipment_class_profile"
       RESTART IDENTITY CASCADE`);
@@ -102,9 +108,8 @@ describeDb('rec engine: a forecast band breach is a fault, as an open alert is',
       await owner.query(`INSERT INTO signal_binding_version (tenant_id, source_system, external_id, signal_key, measurement_role,
           component_id, origin, imei, canonical_unit, valid_from, valid_to, is_primary, status, expected_period_seconds)
         VALUES ('acme', $1, 'DG-1', $2, $2, '', 'physical', 'imei-1', 'u', '2026-01-01T00:00:00Z', NULL, true, 'active', 60)`, [SS, s]);
-      await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-        VALUES ('acme', 'imei-1', $1, 50, 'u', $2, $2, 'live')`, [s, new Date(NOW.getTime() - 3 * 60_000)]);
     }
+    await lastReadings();
   });
 
   /** Twenty working days of residuals (08 first hour +18, 09–16 steady ±0.5), then today's hours given. */
@@ -165,7 +170,9 @@ describeDb('rec engine: a forecast band breach is a fault, as an open alert is',
 
   it('3. a stale sensor is not observed, whatever its last band verdict said', async () => {
     await residuals([[7, 0, false], [8, 18, true], [9, 0.2, true], [10, 6, true]]);
-    await owner.query(`UPDATE telemetry_reading SET source_timestamp = source_timestamp - interval '3 hours' WHERE signal = 'coolant_temp'`);
+    // GridDB cannot move a reading: start again with coolant's three hours older.
+    await clearReadings(owner);
+    await lastReadings({ coolant_temp: 3 * HOUR + 3 * 60_000 });
     const b = await run();
     expect(coolant(b).state).toBe('not_observed');
     expect(b.outcome).not.toBe('attributed');

@@ -1,75 +1,22 @@
 import 'reflect-metadata';
 import { DataSource } from 'typeorm';
-import { MailService, OutgoingMail } from '../src/mail/mail.service';
 import { TELEMETRY_READING_V1 } from '../src/projection/contracts/contracts';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
-import { GriddbMirrorService } from '../src/telemetry/griddb/griddb-mirror.service';
-import {
-  containerName, MirrorReading, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore,
-} from '../src/telemetry/griddb/griddb-store';
 import { NewReading } from '../src/telemetry/store/telemetry-store';
-import {
-  setTelemetryStoreForTests, telemetry, telemetryReadMode, telemetryWriteMode,
-} from '../src/telemetry/store/telemetry-store.factory';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
 import { TelemetryService } from '../src/telemetry/telemetry.service';
-import { createAppDataSource, createTestDataSource, describeDb, ensureFixtureMonths, undoMigrationNamed } from './db';
+import { installMemoryGridDb, MemoryGridDb } from './support/memory-griddb';
+import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
 
 /**
- * GridDB as the store sees it: windows to read, and a put that replaces whatever a key
- * holds, which is GridDB's own rule and the reason the writer must decide first. It can
- * be told to refuse writes, and to dawdle between a read and a write, so two writers
- * that were not serialised would interleave.
- */
-class MemoryGridDb implements SeriesBackend, TelemetryWriteStore {
-  containers = new Map<string, Map<number, SeriesRow>>();
-  refuse = false;
-  readDelayMs = 0;
-  resets = 0;
-  async ping() {}
-  reset() { this.resets++; }
-  async write(readings: MirrorReading[]) {
-    if (this.refuse) throw new Error('GridDB: disk full');
-    for (const r of readings) {
-      const name = containerName(r);
-      const rows = this.containers.get(name) ?? new Map<number, SeriesRow>();
-      rows.set(r.sourceTimestamp.getTime(), { at: r.sourceTimestamp, value: r.value, unit: r.unit, receivedAt: r.receivedAt, source: r.source });
-      this.containers.set(name, rows);
-    }
-    return readings.length;
-  }
-  private rows(key: SeriesKey, month: Date) {
-    return [...(this.containers.get(containerName({ ...key, sourceTimestamp: month }))?.values() ?? [])]
-      .sort((a, b) => a.at.getTime() - b.at.getTime());
-  }
-  async window(key: SeriesKey, month: Date, from: Date, to: Date) {
-    const out = this.rows(key, month).filter((r) => r.at >= from && r.at <= to);
-    if (this.readDelayMs) await new Promise((r) => setTimeout(r, this.readDelayMs));
-    return out;
-  }
-  async newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date) {
-    return this.rows(key, month).filter((r) => r.at >= notBefore && r.at <= notAfter).pop() ?? null;
-  }
-  held(tenantId: string, imei: string, signal: string, at: Date): SeriesRow | undefined {
-    return this.containers.get(containerName({ tenantId, imei, signal, sourceTimestamp: at }))?.get(at.getTime());
-  }
-  count(): number {
-    return [...this.containers.values()].reduce((a, c) => a + c.size, 0);
-  }
-}
-
-class FakeMail {
-  sent: OutgoingMail[] = [];
-  async send(mail: OutgoingMail): Promise<boolean> { this.sent.push(mail); return true; }
-}
-
-/**
- * D65's flip: with TELEMETRY_STORE_WRITE=griddb every writer puts readings into GridDB
- * and none into `telemetry_reading`, by the rules G06 gives each writer.
+ * D65's write path: every writer puts readings into GridDB, by the rules G06 gives each
+ * writer. Postgres holds none; it keeps the catalog and the failure record.
  *
- * GridDB is the in-memory stand-in above (CI has none; its client is x86_64-only). What
- * is proved here is the writer's half: the rule, the container lock, the catalog's
- * account check and the failure record. The two concurrency tests are the ones CLAUDE.md
- * asks of anything that reads before it writes.
+ * GridDB is the shared in-memory stand-in (CI has none; its client is x86_64-only), and
+ * `griddb-real.spec.ts` proves the real one holds a put the same way. What is proved
+ * here is the writer's half: the rule, the container lock, the catalog's account check
+ * and the failure record. The concurrency tests are the ones CLAUDE.md asks of anything
+ * that reads before it writes.
  */
 describeDb('griddb write flip', () => {
   let owner: DataSource;
@@ -85,55 +32,33 @@ describeDb('griddb write flip', () => {
     tenantId: ACME, imei: 'IMEI-W', signal: 'current', value: 1, unit: 'A', receivedAt: o.at, source: 'live', ...o,
   });
   const spanning = <R>(fn: (m: Parameters<Parameters<typeof runTenantSpanning>[2]>[0]) => Promise<R>) => runTenantSpanning(app, 'test write', fn);
-  const pgRows = async () => Number((await owner.query(`SELECT count(*) AS n FROM telemetry_reading`))[0].n);
   const state = async () => (await owner.query(`SELECT failing_since, last_error FROM griddb_mirror_state WHERE id = 1`))[0];
-  const flipped = { TELEMETRY_STORE_READ: 'griddb', TELEMETRY_STORE_WRITE: 'griddb' };
 
   beforeAll(async () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await ensureFixtureMonths(owner, at(-24 * 60 * 3), at(24 * 60 * 3));
     for (const t of [ACME, GLOBEX]) await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ($1, $1)`, [t]);
-    // Who the "GridDB has stopped" email goes to.
-    await owner.query(
-      `INSERT INTO platform_user (email, full_name, role, status, password_hash) VALUES ('ops@example.test', 'Ops Person', 'master-admin', 'active', 'x')`);
     app = await createAppDataSource();
   }, 60_000);
 
   beforeEach(async () => {
-    gd = new MemoryGridDb();
-    setTelemetryStoreForTests(flipped, gd);
-    await owner.query(`TRUNCATE telemetry_reading, telemetry_series_month`);
+    // A fresh one, not a cleared one: tests set refuse, a read delay, and count resets.
+    gd = installMemoryGridDb();
+    await owner.query(`TRUNCATE telemetry_series_month`);
     await owner.query(`UPDATE griddb_mirror_state SET failing_since = NULL, last_error = NULL, alerted_down_at = NULL WHERE id = 1`);
   });
 
   afterAll(async () => {
-    setTelemetryStoreForTests({}, null);
     await app?.destroy();
     await owner?.destroy();
   });
 
-  describe('choosing the write store', () => {
-    it('writes to GridDB only when reads come from GridDB too', () => {
-      expect(telemetryWriteMode()).toBe('griddb');
-      setTelemetryStoreForTests({ TELEMETRY_STORE_WRITE: 'griddb' }, gd);
-      expect([telemetryReadMode(), telemetryWriteMode()]).toEqual(['postgres', 'postgres']);
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'compare', TELEMETRY_STORE_WRITE: 'griddb' }, gd);
-      expect(telemetryWriteMode()).toBe('postgres');
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'griddb', TELEMETRY_STORE_WRITE: 'gridb' }, gd);
-      expect(telemetryWriteMode()).toBe('postgres');
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'griddb' }, gd);
-      expect([telemetryReadMode(), telemetryWriteMode()]).toEqual(['griddb', 'postgres']);
-    });
-  });
-
   describe('a resend: the first copy stands', () => {
-    it('stores new readings in GridDB and none in Postgres, and reads them back', async () => {
+    it('stores new readings in GridDB, and reads them back', async () => {
       const n = await spanning((m) => telemetry.insertReadings(m, [reading({ at: at(1), value: 5 }), reading({ at: at(2), value: 6 })]));
       expect(n).toBe(2);
       expect(gd.count()).toBe(2);
-      expect(await pgRows()).toBe(0);
       const back = await withTenantId(app, ACME, (m) => telemetry.read(m, ACME, ['IMEI-W'], ['current'], at(0), at(5)));
       expect(back.get('current')!.map((r) => r.value)).toEqual([5, 6]);
     });
@@ -186,13 +111,26 @@ describeDb('griddb write flip', () => {
       await spanning((m) => telemetry.upsertMinutes(m, [reading({ at: at(1), value: 5, receivedAt: at(1) })]));
       await spanning((m) => telemetry.upsertMinutes(m, [reading({ at: at(1), value: 8, unit: 'mA', source: 'replayed', receivedAt: at(2) })]));
       expect(gd.held(ACME, 'IMEI-W', 'current', at(1))!).toMatchObject({ value: 8, unit: 'A', source: 'live', receivedAt: at(2) });
-      expect(await pgRows()).toBe(0);
     });
 
     it('addToMinutes adds two uploads in one minute', async () => {
       await spanning((m) => telemetry.addToMinutes(m, [reading({ signal: 'logger_records_lost', at: at(1), value: 3 })]));
       await spanning((m) => telemetry.addToMinutes(m, [reading({ signal: 'logger_records_lost', at: at(1), value: 4 })]));
       expect(gd.held(ACME, 'IMEI-W', 'logger_records_lost', at(1))!.value).toBe(7);
+    });
+
+    it("addToMinutes adds a batch's own repeat, and takes the newest arrival as motor ingest's DO UPDATE did", async () => {
+      // Moved from the mirror's revision tests: a minute completed by a second upload must
+      // end with the sum, whether the two parts land in one batch or two.
+      await spanning((m) => telemetry.addToMinutes(m, [
+        reading({ signal: 'motor_starts', unit: 'starts', at: at(1), value: 3, receivedAt: at(2) }),
+        reading({ signal: 'motor_starts', unit: 'starts', at: at(1), value: 4, receivedAt: at(3) }),
+      ]));
+      expect(gd.held(ACME, 'IMEI-W', 'motor_starts', at(1))!).toMatchObject({ value: 7, unit: 'starts', receivedAt: at(3) });
+      // A late resend of the first part, by a writer whose rule is "first copy stands",
+      // cannot undo the completed minute.
+      expect(await spanning((m) => telemetry.insertReadings(m, [reading({ signal: 'motor_starts', unit: 'starts', at: at(1), value: 3 })]))).toBe(0);
+      expect(gd.held(ACME, 'IMEI-W', 'motor_starts', at(1))!.value).toBe(7);
     });
 
     it('two additions to one minute fired together both count: the lock serialises read-then-add', async () => {
@@ -254,25 +192,10 @@ describeDb('griddb write flip', () => {
       });
       await expect(attempt).rejects.toThrow(/disk full/);
     }, 10_000);
-
-    it("the mirror's ping no longer clears a failure the writers recorded, and the email says Postgres holds nothing", async () => {
-      await owner.query(`UPDATE griddb_mirror_state SET heartbeat_at = now() WHERE id = 1`);
-      const mail = new FakeMail();
-      const mirror = new GriddbMirrorService(app, mail as unknown as MailService, gd);
-      gd.refuse = true;
-      await expect(spanning((m) => telemetry.insertReadings(m, [reading({ at: at(1) })]))).rejects.toThrow();
-      await owner.query(`UPDATE griddb_mirror_state SET failing_since = now() - interval '6 minutes' WHERE id = 1`);
-      const r = await mirror.pass();
-      expect(r.ok).toBe(true);
-      expect((await state()).failing_since).not.toBeNull();
-      expect(r.alert).toBe('down');
-      expect(mail.sent.length).toBeGreaterThan(0);
-      expect(mail.sent[0].text).toMatch(/Postgres no longer holds readings/);
-    });
   });
 
   describe('the writers', () => {
-    it('legacy ingest counts accepted and duplicates as before, and stores into GridDB only', async () => {
+    it('legacy ingest counts accepted and duplicates as before, and stores into GridDB', async () => {
       await owner.query(
         `INSERT INTO sensor_map_projection (source_system, external_id, tenant_id, checksum, imei, signal, unit)
          VALUES ($1, 'sm-w', $2, 'x', 'IMEI-W', 'current', 'A') ON CONFLICT DO NOTHING`, [SRC, ACME]);
@@ -284,7 +207,6 @@ describeDb('griddb write flip', () => {
       expect(await service.ingest(envelope(5, [1, 2, 3]), at(10))).toEqual({ accepted: 3, duplicates: 0, rejected: 0 });
       expect(await service.ingest(envelope(9, [3, 4]), at(11))).toEqual({ accepted: 1, duplicates: 1, rejected: 0 });
       expect(gd.held(ACME, 'IMEI-W', 'current', at(3))!.value).toBe(5);
-      expect(await pgRows()).toBe(0);
     });
 
     it('newestReadingAt reads what the writers wrote', async () => {
@@ -301,13 +223,6 @@ describeDb('griddb write flip', () => {
 
     it('trimming a device is refused rather than half done', async () => {
       await expect(spanning((m) => telemetry.trimBefore(m, ACME, 'IMEI-W', at(5)))).rejects.toThrow(/not supported/);
-    });
-
-    it('with writes still on Postgres, nothing above reaches GridDB directly', async () => {
-      setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'griddb' }, gd);
-      await spanning((m) => telemetry.insertReadings(m, [reading({ at: at(1) })]));
-      expect(gd.count()).toBe(0);
-      expect(await pgRows()).toBe(1);
     });
   });
 

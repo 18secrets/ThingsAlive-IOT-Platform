@@ -4,7 +4,6 @@ import { DeviceProjection } from '../projection/entities/device-projection.entit
 import { SensorMapProjection } from '../projection/entities/sensor-map-projection.entity';
 import { ProjectionRejection } from '../projection/entities/projection-rejection.entity';
 import { TenantMap } from '../projection/entities/tenant-map.entity';
-import { TelemetryReading } from '../telemetry/telemetry-reading.entity';
 import { PlatformAccessLog } from '../audit/platform-access-log.entity';
 import { EquipmentClassProfile } from '../catalog/entities/equipment-class-profile.entity';
 import { EquipmentClassFormula } from '../catalog/entities/equipment-class-formula.entity';
@@ -119,7 +118,6 @@ export const ENTITIES = [
   DeviceProjection,
   SensorMapProjection,
   ProjectionRejection,
-  TelemetryReading,
   PlatformAccessLog,
   EquipmentClassProfile,
   ScenarioDefinition,

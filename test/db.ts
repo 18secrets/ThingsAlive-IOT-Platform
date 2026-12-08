@@ -86,16 +86,15 @@ export async function undoMigrationNamed(ds: DataSource, migrationName: string):
 /**
  * The monthly partitions a spec's fixed-date fixtures write into.
  *
- * The migrations create `telemetry_reading` and `prediction` months relative to
- * `now()`, from two months back. Specs pin their clocks to fixed dates instead
- * (`NOW = 2026-09-22`), so on 1 Dec 2026 a fresh schema stopped having September:
- * every insert failed with "no partition of relation", and a prediction fell into
- * `prediction_default`. The specs did not change; the calendar did. Call this right
- * after `runMigrations` in a spec whose fixtures are dated, so the months it needs
- * exist whatever day the suite runs on.
+ * The migrations create `prediction` months relative to `now()`, from two months back.
+ * Specs pin their clocks to fixed dates instead (`NOW = 2026-09-22`), so on 1 Dec 2026 a
+ * fresh schema stopped having September and a prediction fell into `prediction_default`.
+ * The specs did not change; the calendar did. Call this right after `runMigrations` in a
+ * spec whose fixtures are dated, so the months it needs exist whatever day the suite
+ * runs on. (Readings needed months too, until they moved to GridDB, which has none to build.)
  *
- * Uses the migrations' own functions, so each month gets the same row-level policy
- * a production month does: a partition made by hand here would be readable by every
+ * Uses the migrations' own function, so each month gets the same row-level policy a
+ * production month does: a partition made by hand here would be readable by every
  * tenant and would prove nothing about isolation.
  */
 export async function ensureFixtureMonths(
@@ -105,7 +104,6 @@ export async function ensureFixtureMonths(
     month <= to;
     month = new Date(Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1))) {
     const day = month.toISOString().slice(0, 10);
-    await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [day]);
     await owner.query(`SELECT ta_ensure_prediction_partition($1::date)`, [day]);
   }
 }

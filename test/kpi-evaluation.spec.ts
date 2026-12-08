@@ -6,14 +6,13 @@ import { ClientFormula } from '../src/client-catalog/entities/client-formula.ent
 import { EquipmentProfile } from '../src/equipment/equipment-profile.entity';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
-import { TelemetryWindowReader } from '../src/kpi/services/telemetry-window-reader';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { WorkOrder } from '../src/work/entities/work-order.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -45,7 +44,8 @@ describeDb('KPI runtime evaluator', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'work_order', 'device_projection',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'work_order', 'device_projection',
       'equipment_shift', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -108,9 +108,9 @@ describeDb('KPI runtime evaluator', () => {
 
   const seedReadings = async (points: { hoursAgo: number; value: number }[]) => runTenantSpanning(
     owner, 'test fixture', async (m) => {
-      await m.getRepository(TelemetryReading).save(points.map((p) => ({
+      await seedReadingsIn(m, points.map((p) => ({
         tenantId: 'acme', imei: IMEI, signal: 'coolant_temp_c', value: p.value, unit: 'degC',
-        sourceTimestamp: new Date(NOW.getTime() - p.hoursAgo * HOUR), receivedAt: NOW, source: 'live' as const,
+        at: new Date(NOW.getTime() - p.hoursAgo * HOUR), receivedAt: NOW, source: 'live',
       })));
     },
   );
@@ -132,9 +132,9 @@ describeDb('KPI runtime evaluator', () => {
       expectedPeriodSeconds: null, isPrimary: true, status: 'active',
       discoveredFrom: null, discoveredBy: 'manual', approvedBy: 'u-master', approvedAt: NOW,
     });
-    await m.getRepository(TelemetryReading).save(hoursAgo.map((h) => ({
+    await seedReadingsIn(m, hoursAgo.map((h) => ({
       tenantId: 'acme', imei: IMEI, signal: 'engine_running_status', value: 1, unit: 'state',
-      sourceTimestamp: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live' as const,
+      at: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live',
     })));
   });
 
@@ -250,19 +250,6 @@ describeDb('KPI runtime evaluator', () => {
     const envelopes = await evaluator.evaluateAll(scope, EQUIPMENT, NOW);
     expect(envelopes).toHaveLength(1);
     expect(envelopes[0]).toMatchObject({ formulaKey: 'avg_coolant', readiness: 'not_configured', reason: 'unbound' });
-  });
-
-  it('9. §3: the batched query touches only the partitions the window needs, not every partition', async () => {
-    await owner.query(`SELECT ensure_telemetry_partition($1::date)`, ['2026-09-01']);
-    await owner.query(`SELECT ensure_telemetry_partition($1::date)`, ['2026-01-01']);
-    const reader = new TelemetryWindowReader();
-    const { partitions, planText } = await runTenantSpanning(owner, 'test fixture', (m) => reader.explainPartitions(
-      m, 'acme', [IMEI], ['coolant_temp_c'], new Date(NOW.getTime() - 12 * HOUR), NOW,
-    ));
-    expect(partitions.length).toBeGreaterThan(0);
-    expect(partitions).not.toContain('2026_01');
-    // eslint-disable-next-line no-console
-    console.log(`§3 EXPLAIN (12h window) — touched partitions: ${partitions.join(', ')}\n${planText}`);
   });
 
   it('§7: one KPI over a 12-hour window, measured', async () => {

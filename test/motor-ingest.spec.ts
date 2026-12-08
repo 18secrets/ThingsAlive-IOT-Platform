@@ -6,6 +6,7 @@ import { createApp } from '../src/main';
 import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { batches, MINI_1HP, SCENARIOS, simulate, SimRecord } from '../scripts/motor-logger-sim';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 const MIGRATION = 'MotorLoggerIngest1763900000000';
 const SECRET = 'test-secret-motor-ingest';
@@ -135,9 +136,8 @@ describeDb('motor logger: from what the receiver stores to telemetry', () => {
   const NOW = new Date('2026-11-09T12:00:00.000Z');
   const END = Math.floor(NOW.getTime() / 1000);
   const count = async (sql: string) => (await owner.query(sql))[0].n as number;
-  const series = (signal: string) => owner.query(
-    `SELECT "value"::float8 AS "v" FROM "telemetry_reading" WHERE "imei" = 'MOTOR_001' AND "signal" = $1 ORDER BY "source_timestamp"`, [signal],
-  ).then((rows: { v: number }[]) => rows.map((r) => r.v));
+  const series = async (signal: string) => memoryGridDb().all()
+    .filter((r) => r.imei === 'MOTOR_001' && r.signal === signal).map((r) => r.value);
 
   /** A simulated stretch, sent the way the device sends it, stored the way the receiver stores it. */
   const sendAndStore = async (scenario: (typeof SCENARIOS)[number], seconds: number, endUnix = END, lostTotal = 0) => {
@@ -159,7 +159,8 @@ describeDb('motor logger: from what the receiver stores to telemetry', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory", "tenant_parameter" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory", "tenant_parameter" CASCADE`);
     await owner.query(`DELETE FROM "equipment_profile"`);
   });
 
@@ -232,16 +233,16 @@ describeDb('motor logger: from what the receiver stores to telemetry', () => {
   it('an assigned logger\'s readings become one-minute telemetry in its account; an unassigned one\'s do not', async () => {
     await sendAndStore('normal', 120);
     await motors.processPending(NOW);
-    expect(await count(`SELECT count(*)::int AS n FROM telemetry_reading`)).toBe(0);
+    expect(memoryGridDb().count()).toBe(0);
 
     await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log"`);
     await assign();
     await sendAndStore('normal', 120);
     await motors.processPending(NOW);
-    const signals = (await owner.query(`SELECT DISTINCT signal, tenant_id FROM telemetry_reading ORDER BY signal`));
-    expect(signals.map((r: { signal: string }) => r.signal)).toEqual(expect.arrayContaining(
+    const stored = memoryGridDb().all();
+    expect([...new Set(stored.map((r) => r.signal))]).toEqual(expect.arrayContaining(
       ['input_power', 'motor_current', 'motor_current_max', 'supply_voltage', 'supply_voltage_min', 'supply_voltage_max']));
-    expect(signals.every((r: { tenant_id: string }) => r.tenant_id === 'motors')).toBe(true);
+    expect(stored.every((r) => r.tenantId === 'motors')).toBe(true);
     expect((await series('motor_current')).length).toBeLessThanOrEqual(3); // two minutes, not 120 rows
   });
 
@@ -262,12 +263,13 @@ describeDb('motor logger: from what the receiver stores to telemetry', () => {
     await motors.processPending(NOW);
     await sendAndStore('overload', 30, END);
     await motors.processPending(NOW);
-    const [check] = await owner.query(
-      `SELECT t.value::float8 AS v, (SELECT avg(current_a)::float8 FROM motor_sensor_records r
-          WHERE date_trunc('minute', r.reading_at) = t.source_timestamp) AS expected
-         FROM telemetry_reading t WHERE t.signal = 'motor_current'
-        ORDER BY (SELECT count(*) FROM motor_sensor_records r WHERE date_trunc('minute', r.reading_at) = t.source_timestamp) DESC LIMIT 1`);
-    expect(check.v).toBeCloseTo(check.expected, 6);
+    // The fullest minute is the one most likely to have been split across the passes.
+    const [fullest] = await owner.query(
+      `SELECT date_trunc('minute', reading_at) AS "minute", avg(current_a)::float8 AS expected
+         FROM motor_sensor_records GROUP BY 1 ORDER BY count(*) DESC LIMIT 1`);
+    const held = memoryGridDb().held('motors', 'MOTOR_001', 'motor_current', new Date(fullest.minute));
+    expect(held).toBeDefined();
+    expect(held!.value).toBeCloseTo(fullest.expected, 6);
   });
 
   it('counts starts per second before averaging, says when the motor ran and for what share (U6, U9, U2)', async () => {

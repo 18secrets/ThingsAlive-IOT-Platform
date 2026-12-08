@@ -18,6 +18,7 @@ import { createApp } from '../src/main';
 import { PageService } from '../src/page/page.service';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, FixtureReading, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -77,8 +78,9 @@ describeDb('forecast routes: every declared signal, the page\'s answer, scoped',
    */
   beforeEach(async () => {
     rmSync(RECORD, { force: true });
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "forecast_run", "telemetry_reading", "signal_binding_version",
+      TRUNCATE TABLE "forecast_run", "signal_binding_version",
         "client_equipment_class_layout", "client_equipment_class", "equipment_profile",
         "equipment_class_sensor_requirement", "equipment_class_profile" CASCADE`);
     await owner.query(`INSERT INTO equipment_class_profile (slug, version, status, name, expected_signals)
@@ -110,11 +112,14 @@ describeDb('forecast routes: every declared signal, the page\'s answer, scoped',
         await owner.query(`INSERT INTO signal_binding_version (tenant_id, source_system, external_id, signal_key, measurement_role,
             component_id, origin, imei, canonical_unit, valid_from, valid_to, is_primary, status)
           VALUES ($1, $2, $3, $4, $4, '', 'physical', $5, 'u', '2026-01-01', NULL, true, 'active')`, [tenant, SS, ext, signal, imei]);
-        await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-          SELECT $1, $2, $3, $4 + 2 * sin(extract(epoch FROM ts) / 3600 * 2 * pi() / 24), 'u', ts, ts, 'live'
-            FROM generate_series($5::timestamptz, $6::timestamptz, interval '30 minutes') ts`,
-        [tenant, imei, signal, signal === 'oil_pressure_kpa' ? 400 : 80,
-          new Date(CONTEXT_FROM.getTime() - HOUR), new Date(NOW.getTime() + 26 * HOUR)]);
+        // A daily sine about the base, every half hour: a shape the model can learn, so
+        // the band it gives back is the model's and not noise's.
+        const base = signal === 'oil_pressure_kpa' ? 400 : 80;
+        const rows: FixtureReading[] = [];
+        for (let t = CONTEXT_FROM.getTime() - HOUR; t <= NOW.getTime() + 26 * HOUR; t += HOUR / 2) {
+          rows.push({ tenantId: tenant, imei, signal, value: base + 2 * Math.sin((t / HOUR) * 2 * Math.PI / 24), unit: 'u', at: new Date(t) });
+        }
+        await seedReadings(owner, rows);
       }
     }
   }, 60_000);

@@ -1,14 +1,14 @@
 import { promises as dns } from 'dns';
 
 /**
- * The write side of D65's GridDB store: one TimeSeries container per series per month,
- * holding what Postgres holds. Postgres decides which copy of a reading stands and when a
- * reading is revised; this store writes the value it is given over whatever is there.
+ * D65's GridDB client: one TimeSeries container per series per month, holding every raw
+ * reading. `GriddbTelemetryStore` decides which copy of a reading stands and when a
+ * reading is revised; this writes the value it is given over whatever is there.
  *
  * `griddb-node-api` is a native addon for x86_64 Linux only and is not in package.json:
- * the scheduler image installs it (see the Dockerfile), and nothing else may need it. So
- * it is required here, lazily, the first time a store is opened — an api process, a test
- * run or a developer's ARM laptop never loads it and never fails for lack of it.
+ * the images install it (see the Dockerfiles). So it is required here, lazily, the first
+ * time a store is opened — a test run or a developer's ARM laptop never loads it and
+ * never fails for lack of it.
  */
 
 /** The slice of griddb-node-api this file uses. The package ships no types. */
@@ -31,6 +31,9 @@ interface GsModule {
   Type: { TIMESTAMP: unknown; DOUBLE: unknown; STRING: unknown; LONG: unknown };
 }
 
+/** The Nest token for the GridDB client, or null when GRIDDB_* is not set. */
+export const GRIDDB_WRITE_STORE = Symbol('GRIDDB_WRITE_STORE');
+
 export interface MirrorReading {
   tenantId: string;
   imei: string;
@@ -42,14 +45,14 @@ export interface MirrorReading {
   source: string;
 }
 
-/** What the mirror needs from a store. The tests give it a fake; production, GridDB. */
+/** What a writer needs from GridDB. The tests give it an in-memory one; production, GridDB. */
 export interface TelemetryWriteStore {
   /** Throws if GridDB cannot be reached. Cheap: no container is created. */
   ping(): Promise<void>;
   /**
    * Writes each reading over whatever its container holds at that timestamp, and returns
    * how many it wrote. Within one call, the last reading for a timestamp is the one kept.
-   * The caller serialises writers per container (see `GriddbMirrorService`).
+   * The caller serialises writers per container (see `GriddbTelemetryStore.put`).
    */
   write(readings: MirrorReading[]): Promise<number>;
 }
@@ -123,7 +126,7 @@ export interface SeriesBackend {
   arrivals?(key: SeriesKey, month: Date, after: Date, upTo: Date): Promise<SeriesRow[]>;
 }
 
-/** The history back-fill writes like the mirror and then checks what GridDB holds. */
+/** A write store that can also count what a month holds: the expiry's proof. */
 export interface BackfillStore extends TelemetryWriteStore {
   /** Readings in that month's container with `at < before`; 0 when there is no container. */
   count(key: SeriesKey, month: Date, before: Date): Promise<number>;

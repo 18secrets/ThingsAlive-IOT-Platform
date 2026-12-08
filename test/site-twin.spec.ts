@@ -9,6 +9,7 @@ import { LayoutInput, normaliseHeading, SiteTwinService } from '../src/site-twin
 import { composeLayout, frontOf } from '../src/site-twin/compose';
 import { ensureSiteTwinDemo, onboardTwinDemoMachines, tickSiteTwinDemo } from '../src/site-twin/site-twin-demo';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'SiteTwin1763300000000';
 const SECRET = 'test-secret-site-twin';
@@ -46,7 +47,6 @@ describeDb('site twin: layout and live view', () => {
     twins = app.get(SiteTwinService);
     pages = app.get(PageService);
 
-    await owner.query(`SELECT ensure_telemetry_partition('2026-10-01'::date)`);
     for (const t of ['acme', 'globex']) {
       await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING`, [t]);
     }
@@ -78,10 +78,7 @@ describeDb('site twin: layout and live view', () => {
          VALUES ('acme', $1, 'DG-LIVE', $2, $2, '', 'physical', 'imei-DG-LIVE', $2, 'x', '2026-01-01', true, 'active', 'manual', 'u', '2026-01-01')`,
         [SRC, role],
       );
-      await owner.query(
-        `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-           VALUES ('acme', 'imei-DG-LIVE', $1, $2, $3, $3, 'live')`, [role, value, new Date(NOW.getTime() - 120_000)],
-      );
+      await seedReadings(owner, [{ tenantId: 'acme', imei: 'imei-DG-LIVE', signal: role, value, at: new Date(NOW.getTime() - 120_000) }]);
     }
     // An engine reading from an hour ago is older than any sample may speak for.
     await owner.query(
@@ -90,10 +87,9 @@ describeDb('site twin: layout and live view', () => {
        VALUES ('acme', $1, 'DG-SILENT', 'engine_running_status', 'engine_running_status', '', 'physical', 'imei-DG-SILENT', 'e', 'x', '2026-01-01', true, 'active', 'manual', 'u', '2026-01-01')`,
       [SRC],
     );
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-         VALUES ('acme', 'imei-DG-SILENT', 'engine_running_status', 1, $1, $1, 'live')`, [new Date(NOW.getTime() - 3_600_000)],
-    );
+    await seedReadings(owner, [{
+      tenantId: 'acme', imei: 'imei-DG-SILENT', signal: 'engine_running_status', value: 1, at: new Date(NOW.getTime() - 3_600_000),
+    }]);
     // DG-LIVE has a bound, fresh signal; DG-SILENT has the binding and nothing since.
     for (const [id, fresh] of [['DG-LIVE', true], ['DG-SILENT', false]] as const) {
       await owner.query(
@@ -103,10 +99,7 @@ describeDb('site twin: layout and live view', () => {
         [SRC, id, `imei-${id}`],
       );
       if (fresh) {
-        await owner.query(
-          `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-             VALUES ('acme', $1, 'coolant', 1, $2, $2, 'live')`, [`imei-${id}`, new Date(NOW.getTime() - 60_000)],
-        );
+        await seedReadings(owner, [{ tenantId: 'acme', imei: `imei-${id}`, signal: 'coolant', value: 1, at: new Date(NOW.getTime() - 60_000) }]);
       }
     }
   }, 90_000);

@@ -1040,6 +1040,27 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   more than ten minutes behind, the scheduler emails through the existing incident mail
   (the one motor alerts use, `INCIDENT_NOTIFY_ENABLED`): once on the way down, once on recovery,
   never once per pass. After the flip the same check moves to the write path.
+- **Amended 2026-12-08 by Tapas: Postgres holds no readings, and the table is dropped.**
+  "No dependency on postgres" for telemetry: this reverses "no migration deletes the table"
+  above. demo-stream moved to GridDB on Dev on 8 Dec (`TELEMETRY_STORE_*` and `GRIDDB_*` set,
+  redeployed from main); after it, Postgres took no new readings and the mirror's queue was
+  empty, and every month Feb-Nov had already matched by count in the back-fill. Migration
+  `1767500000000` drops `telemetry_reading` and its partitions, the mirror's queue and
+  trigger, the back-fill, `ensure_telemetry_partition`, `drop_archived_telemetry_partition`
+  and `telemetry_series_rebuild`, and refuses while the queue holds anything. The
+  `postgres` and `compare` modes, the Postgres store, the mirror, the back-fill, partition
+  maintenance and Postgres's archive pass are removed from the code; `TELEMETRY_STORE_*`
+  is no longer read. What stays in Postgres for telemetry: the catalog
+  (`telemetry_series_month`, with its policy), the container advisory locks, the failure
+  record (`griddb_mirror_state`, name kept) and the archive log. A process without
+  `GRIDDB_*` still starts, and its first telemetry call fails naming what is missing.
+  The "GridDB has stopped" email moves to `GriddbHealthService` on the scheduler behind
+  `GRIDDB_HEALTH_ENABLED=true`: a ping each minute, and the writers' own failure record.
+  **Tests** run every reading through the real `GriddbTelemetryStore` over an in-memory
+  GridDB (`test/support/memory-griddb.ts`, installed per spec file), because CI has no
+  GridDB and its client is x86_64-only; the real-GridDB specs still run when `GRIDDB_HOST`
+  is set. What that does not prove is GridDB's own behaviour under load, which was never
+  measured (see "Proceeding without the rest of the gate").
 
 ## Open, and blocking something
 

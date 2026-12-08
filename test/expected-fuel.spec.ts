@@ -8,6 +8,7 @@ import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { ClassFuelFigures, DIESEL_DENSITY_G_PER_L, expectedShiftFuel } from '../src/shift-fuel/expected-fuel';
 import { ExpectedFuelApiService } from '../src/shift-fuel/expected-fuel-api.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 
 /** The fuel figures are written through `class-fuel-figures.ts`, as the import and authoring do. */
@@ -108,8 +109,9 @@ describeDb('a brand-new machine gets its first shift\'s litres before any histor
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`TRUNCATE TABLE "equipment_shift", "equipment_profile", "equipment_class_profile",
-      "telemetry_reading", "legacy_shift_metric", "shift_fuel_forecast" CASCADE`);
+      "legacy_shift_metric", "shift_fuel_forecast" CASCADE`);
   });
 
   const klass = (figures: Record<string, unknown>) => saveClass(owner, {
@@ -139,7 +141,8 @@ describeDb('a brand-new machine gets its first shift\'s litres before any histor
     await machine('EX-NEW-01');
     await dayAndNight('EX-NEW-01');
     // Nothing about this machine exists anywhere but its record and its schedule.
-    for (const table of ['telemetry_reading', 'legacy_shift_metric', 'shift_fuel_forecast']) {
+    expect(memoryGridDb().count()).toBe(0);
+    for (const table of ['telemetry_series_month', 'legacy_shift_metric', 'shift_fuel_forecast']) {
       expect(await owner.query(`SELECT 1 FROM "${table}"`)).toEqual([]);
     }
 

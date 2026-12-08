@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { CADENCE_SECONDS, DEMO_MACHINES, DEMO_TENANT, imeiOf, running, seedDemo, topUpDemo } from '../src/database/seeds/seed-demo';
 import { createTestDataSource, describeDb } from './db';
+import { memoryGridDb, seedReadings } from './support/memory-griddb';
 
 /** A Tuesday, 12:30 in Pune — the seed's own test clock. */
 const SEEDED = new Date('2026-10-06T07:00:00.000Z');
@@ -26,20 +27,17 @@ describeDb('seed:demo top-up continues fuel_consumption', () => {
     await owner.runMigrations({ transaction: 'all' });
     await seedDemo(owner, { now: SEEDED, env: ENABLED });
     // The other stream's last fuel rate on EX-01, as dev had it.
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       VALUES ($1, $2, 'fuel_consumption', 12.9, 'L/h', $3, $3, 'simulated')`,
-      [DEMO_TENANT, imei('EX-01'), STOPPED],
-    );
+    await seedReadings(owner, [
+      { tenantId: DEMO_TENANT, imei: imei('EX-01'), signal: 'fuel_consumption', value: 12.9, unit: 'L/h', at: STOPPED, source: 'simulated' },
+    ]);
   }, 180_000);
 
   afterAll(async () => { await owner?.destroy(); });
 
-  const fuel = async (externalId: string): Promise<{ at: Date; value: number }[]> => (await owner.query(
-    `SELECT source_timestamp AS at, value FROM telemetry_reading
-      WHERE tenant_id = $1 AND imei = $2 AND signal = 'fuel_consumption' ORDER BY source_timestamp`,
-    [DEMO_TENANT, imei(externalId)],
-  )).map((r: { at: Date; value: string }) => ({ at: new Date(r.at), value: Number(r.value) }));
+  // Oldest first: `all()` orders each series by time.
+  const fuel = async (externalId: string): Promise<{ at: Date; value: number }[]> => memoryGridDb().all(DEMO_TENANT)
+    .filter((r) => r.imei === imei(externalId) && r.signal === 'fuel_consumption')
+    .map((r) => ({ at: r.at, value: r.value }));
 
   it('two top-ups fired together both settle, and the gap from its last fuel reading to now is filled once', async () => {
     const results = await Promise.allSettled([

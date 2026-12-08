@@ -60,11 +60,10 @@ export interface MachineRef {
  * the tenant-spanning transaction it ran in before, and a server-resolved tenant — never
  * a table, partition or container name.
  *
- * The methods are shaped by what their callers ask, not by a query language: the
- * Postgres store carries today's SQL verbatim, so moving a caller here changes nothing.
- * A GridDB store answers the same methods by reading the series' windows and joining or
- * aggregating in Node, bounded by the same windows, because GridDB cannot join to
- * `signal_binding_version` the way these statements do.
+ * The methods are shaped by what their callers ask, not by a query language: they began
+ * as the SQL each caller ran against Postgres. GridDB answers them by reading the series'
+ * windows and joining or aggregating in Node, bounded by the same windows, because
+ * GridDB cannot join to `signal_binding_version` the way those statements did.
  */
 export interface TelemetryStore {
   // ------------------------------------------------- KPI windows (task QCE2)
@@ -135,6 +134,11 @@ export interface TelemetryStore {
     m: Queryable, tenantId: string, imei: string, signal: string, value: number, unit: string | null, at: Date,
   ): Promise<void>;
   insertTwinLoad(m: Queryable, tenantId: string, imei: string, signal: string, value: number, at: Date): Promise<void>;
+  /**
+   * Removes every reading one account holds, and returns how many series-months that was.
+   * The demo reset only: deleting an account's Postgres rows no longer deletes its readings.
+   */
+  removeAccount(m: Queryable, tenantId: string): Promise<number>;
   /** Removes one device's readings before `before`; returns how many. The demo's 'new' machines only. */
   trimBefore(m: Queryable, tenantId: string, imei: string, before: Date): Promise<number>;
 }

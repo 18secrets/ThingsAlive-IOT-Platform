@@ -9,10 +9,10 @@ import { PredictionBaseline } from '../src/prediction/entities/prediction-baseli
 import { BaselineService } from '../src/prediction/services/baseline.service';
 import { PredictionService } from '../src/prediction/services/prediction.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 /**
  * The prediction runtime against a real Postgres (tasks P1-12, P1-13).
@@ -45,10 +45,6 @@ describeDb('prediction runtime', () => {
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
     await ensureFixtureMonths(owner);
-    // The fixtures are pinned to August–September 2026, but the migration only builds
-    // partitions from two months before the day it runs, so a fresh database stops
-    // covering them as the calendar moves on. Build the fixture months explicitly.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-08-01'::date), ensure_telemetry_partition('2026-09-01'::date)`);
     ds = await createAppDataSource();
     baselines = new BaselineService(ds);
     predictions = new PredictionService(ds);
@@ -67,7 +63,7 @@ describeDb('prediction runtime', () => {
       tenantId: 'acme', imei: IMEI, signal,
       value: i % 2 === 0 ? 78 : 82,
       unit: 'degC',
-      sourceTimestamp: new Date(NOW.getTime() - (i + 1) * 12 * 3_600_000),
+      at: new Date(NOW.getTime() - (i + 1) * 12 * 3_600_000),
       receivedAt: NOW, source,
     }));
 
@@ -87,8 +83,9 @@ describeDb('prediction runtime', () => {
   });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     for (const t of ['work_order_event', 'work_order', 'work_order_counter',
-      'prediction', 'prediction_baseline', 'telemetry_reading',
+      'prediction', 'prediction_baseline',
       'equipment_scenario', 'device_projection', 'client_scenario']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -102,17 +99,17 @@ describeDb('prediction runtime', () => {
       await bindProjectedDevice(m, { tenantId: 'acme', sourceSystem: SOURCE, externalId: ASSET, imei: IMEI });
       await m.getRepository(ClientScenario).save(scenario('dg-coolant-overheat', ['coolant_temp']));
       await m.getRepository(EquipmentScenario).save(activate('dg-coolant-overheat'));
-      await m.getRepository(TelemetryReading).save(history('coolant_temp'));
+      await seedReadingsIn(m, history('coolant_temp'));
     });
   });
 
   const addReading = (value: number, minutesAfter = 60, source: 'live' | 'replayed' = 'live') =>
     runTenantSpanning(owner, 'test fixture', (m) =>
-      m.getRepository(TelemetryReading).save({
+      seedReadingsIn(m, [{
         tenantId: 'acme', imei: IMEI, signal: 'coolant_temp', value, unit: 'degC',
-        sourceTimestamp: new Date(NOW.getTime() + minutesAfter * 60_000),
+        at: new Date(NOW.getTime() + minutesAfter * 60_000),
         receivedAt: NOW, source,
-      }));
+      }]));
 
   /**
    * Raising a job from a prediction, with a person still in the loop (P1-104).
@@ -247,13 +244,13 @@ describeDb('prediction runtime', () => {
 
     const pair = (load: number, oil: number, minutesAfter: number) =>
       runTenantSpanning(owner, 'test fixture', (m) =>
-        m.getRepository(TelemetryReading).save([
+        seedReadingsIn(m, [
           { tenantId: 'acme', imei: IMEI, signal: 'engine_load', value: load, unit: '%',
-            sourceTimestamp: new Date(NOW.getTime() + minutesAfter * 60_000),
-            receivedAt: NOW, source: 'live' as const },
+            at: new Date(NOW.getTime() + minutesAfter * 60_000),
+            receivedAt: NOW, source: 'live' },
           { tenantId: 'acme', imei: IMEI, signal: 'oil_temperature', value: oil, unit: 'degC',
-            sourceTimestamp: new Date(NOW.getTime() + minutesAfter * 60_000),
-            receivedAt: NOW, source: 'live' as const },
+            at: new Date(NOW.getTime() + minutesAfter * 60_000),
+            receivedAt: NOW, source: 'live' },
         ]));
 
     it('scores a machine on its first shift, with no baseline at all', async () => {
@@ -290,11 +287,11 @@ describeDb('prediction runtime', () => {
       // Oil temperature reported, load not. The model cannot answer; the baseline
       // scorer asks a different question and may still be able to.
       await runTenantSpanning(owner, 'test fixture', (m) =>
-        m.getRepository(TelemetryReading).save({
+        seedReadingsIn(m, [{
           tenantId: 'acme', imei: IMEI, signal: 'oil_temperature', value: 104, unit: 'degC',
-          sourceTimestamp: new Date(NOW.getTime() + 60 * 60_000),
-          receivedAt: NOW, source: 'live' as const,
-        }));
+          at: new Date(NOW.getTime() + 60 * 60_000),
+          receivedAt: NOW, source: 'live',
+        }]));
 
       const [p] = (await predictions.scoreAsset(acme, asset, new Date(NOW.getTime() + 120 * 60_000))).written;
       // Physics first, history second, silence last.

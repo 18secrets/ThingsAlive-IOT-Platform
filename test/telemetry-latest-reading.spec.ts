@@ -2,71 +2,73 @@ import { INestApplication } from '@nestjs/common';
 import { DataSource, QueryRunner } from 'typeorm';
 import { RequestScope } from '../src/auth/types/request-scope';
 import { DEMO_CLASS, DEMO_SOURCE, DEMO_TENANT, seedDemo } from '../src/database/seeds/seed-demo';
-import { TelemetrySegment, TelemetryWindowReader } from '../src/kpi/services/telemetry-window-reader';
 import { createApp } from '../src/main';
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
+import { TelemetrySegment } from '../src/telemetry/store/telemetry-store';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
 import { createTestDataSource, describeDb } from './db';
+import { clearReadings, FixtureReading, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const T = 'latest-reading-tenant';
 const DAY = 86_400_000;
 const d = (iso: string) => new Date(iso);
 
 /**
- * The query `latestPerSignalInSegments` issued before QPERF-COVERAGE, verbatim. It is
- * the oracle: the rewrite is only allowed to be faster, never to answer differently.
+ * What the query `latestPerSignalInSegments` issued before QPERF-COVERAGE answered,
+ * restated over every stored row: the newest reading per signal inside a segment
+ * (half-open), no earlier than the earliest segment, at or before `at`, of this account
+ * only. It is the oracle: the store is only allowed to be faster, never to answer
+ * differently — and it reads GridDB month by month, so the oracle must not.
  */
-const ORACLE = `
-  SELECT DISTINCT ON (r."signal") r."signal", r."source_timestamp" AS latest
-    FROM "telemetry_reading" r
-    JOIN unnest($2::text[], $3::text[], $4::timestamptz[], $5::timestamptz[]) AS seg(signal, imei, seg_from, seg_to)
-      ON r."signal" = seg.signal AND r."imei" = seg.imei
-     AND r."source_timestamp" >= seg.seg_from AND (seg.seg_to IS NULL OR r."source_timestamp" < seg.seg_to)
-   WHERE r."tenant_id" = $1 AND r."source_timestamp" >= $6 AND r."source_timestamp" <= $7
-   ORDER BY r."signal", r."source_timestamp" DESC`;
+const oracle = (tenantId: string, segments: TelemetrySegment[], at: Date): Map<string, Date> => {
+  const floor = Math.min(...segments.map((s) => s.from.getTime()));
+  const out = new Map<string, Date>();
+  for (const r of memoryGridDb().all(tenantId)) {
+    const t = r.at.getTime();
+    if (t < floor || t > at.getTime()) continue;
+    const inside = segments.some((s) => s.signal === r.signal && s.imei === r.imei
+      && t >= s.from.getTime() && (s.to === null || t < s.to.getTime()));
+    if (inside && (!out.has(r.signal) || out.get(r.signal)!.getTime() < t)) out.set(r.signal, r.at);
+  }
+  return out;
+};
 
 /**
  * The latest reading per signal within a machine's bindings (task QPERF-COVERAGE). The
- * same answer as before in every case the old query handled, from one index probe per
- * segment instead of a sort over the machine's whole history.
+ * same answer as before in every case the old query handled, now from GridDB's newest
+ * row per month instead of a sort over the machine's whole history.
  */
 describeDb('latest reading per signal', () => {
   let owner: DataSource;
-  const reader = new TelemetryWindowReader();
 
   beforeAll(async () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    for (const month of ['2026-06-01', '2026-07-01', '2026-08-01', '2026-09-01', '2026-10-01', '2026-11-01']) {
-      await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
-    }
   }, 60_000);
 
   afterAll(async () => { await owner?.destroy(); });
-  beforeEach(async () => { await owner.query(`DELETE FROM telemetry_reading WHERE tenant_id = $1`, [T]); });
+  beforeEach(async () => { await clearReadings(owner); });
 
   /** Readings every `stepMinutes` over [from, to], for one device and signal. */
-  const readings = (imei: string, signal: string, from: Date, to: Date, stepMinutes = 60) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       SELECT $1, $2, $3, 1, 'u', g, g, 'test'
-         FROM generate_series($4::timestamptz, $5::timestamptz, ($6 || ' minutes')::interval) AS g`,
-    [T, imei, signal, from, to, String(stepMinutes)],
-  );
+  const readings = (imei: string, signal: string, from: Date, to: Date, stepMinutes = 60, tenantId = T) => {
+    const rows: FixtureReading[] = [];
+    for (let t = from.getTime(); t <= to.getTime(); t += stepMinutes * 60_000) {
+      rows.push({ tenantId, imei, signal, value: 1, unit: 'u', at: new Date(t), source: 'test' });
+    }
+    return seedReadings(owner, rows);
+  };
   const one = (imei: string, signal: string, at: Date) => readings(imei, signal, at, at);
 
   const both = async (segments: TelemetrySegment[], at: Date) => {
-    const now = await runTenantSpanning(owner, 'test fixture', (m) => reader.latestPerSignalInSegments(m, T, segments, at));
-    const oracleRows: { signal: string; latest: Date }[] = await owner.query(ORACLE, [
-      T, segments.map((s) => s.signal), segments.map((s) => s.imei), segments.map((s) => s.from), segments.map((s) => s.to),
-      new Date(Math.min(...segments.map((s) => s.from.getTime()))), at,
-    ]);
+    const now = await runTenantSpanning(owner, 'test fixture', (m) => telemetry.latestPerSignalInSegments(m, T, segments, at));
     const asObject = (m: Map<string, Date>) => Object.fromEntries([...m].map(([k, v]) => [k, v.toISOString()]).sort());
-    return { now: asObject(now), oracle: asObject(new Map(oracleRows.map((r) => [r.signal, new Date(r.latest)]))) };
+    return { now: asObject(now), oracle: asObject(oracle(T, segments, at)) };
   };
 
   // ================================================================= the oracle
-  it('one open segment across three monthly partitions: the newest reading up to at', async () => {
+  it('one open segment across three months: the newest reading up to at', async () => {
     await readings('I1', 'a', d('2026-08-01T00:00:00Z'), d('2026-10-05T23:00:00Z'));
     const r = await both([{ signal: 'a', imei: 'I1', from: d('2026-08-01T00:00:00Z'), to: null }], d('2026-10-06T00:00:00Z'));
     expect(r.now).toEqual({ a: '2026-10-05T23:00:00.000Z' });
@@ -114,16 +116,11 @@ describeDb('latest reading per signal', () => {
   });
 
   it('another tenant\'s readings on the same device and signal never count', async () => {
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-         VALUES ('someone-else', 'I1', 'a', 1, 'u', $1, $1, 'test')`,
-      [d('2026-09-09T00:00:00Z')],
-    );
+    await readings('I1', 'a', d('2026-09-09T00:00:00Z'), d('2026-09-09T00:00:00Z'), 60, 'someone-else');
     await one('I1', 'a', d('2026-09-02T00:00:00Z'));
     const r = await both([{ signal: 'a', imei: 'I1', from: d('2026-09-01T00:00:00Z'), to: null }], d('2026-09-10T00:00:00Z'));
     expect(r.now).toEqual({ a: '2026-09-02T00:00:00.000Z' });
     expect(r.now).toEqual(r.oracle);
-    await owner.query(`DELETE FROM telemetry_reading WHERE tenant_id = 'someone-else'`);
   });
 
   it('randomised: forty fleets of moved devices, closed windows and odd instants — identical to the oracle every time', async () => {
@@ -136,7 +133,7 @@ describeDb('latest reading per signal', () => {
     const at = () => new Date(start + Math.floor(rand() * span));
 
     for (let trial = 0; trial < 40; trial++) {
-      await owner.query(`DELETE FROM telemetry_reading WHERE tenant_id = $1`, [T]);
+      await clearReadings(owner);
       const imeis = ['I1', 'I2', 'I3'];
       const signals = ['s1', 's2', 's3'];
       for (const imei of imeis) {
@@ -158,42 +155,6 @@ describeDb('latest reading per signal', () => {
       expect({ trial, ...r.now }).toEqual({ trial, ...r.oracle });
     }
   }, 120_000);
-
-  // ==================================================================== the work
-  /** Rows the plan actually pulled out of `telemetry_reading`, summed over every scan node. */
-  const rowsRead = (plan: string) => [...plan.matchAll(/Scan[^\n]*on telemetry_reading_\d{4}_\d{2}[^\n]*actual time=[\d.]+\.\.[\d.]+ rows=(\d+) loops=(\d+)/g)]
-    .reduce((n, m) => n + Number(m[1]) * Number(m[2]), 0);
-
-  it('the rows read do not grow with history: 10 days and 90 days read the same handful', async () => {
-    const at = d('2026-10-06T00:00:00Z');
-    const signals = ['a', 'b', 'c', 'd', 'e', 'f'];
-    const plans: string[] = [];
-    for (const days of [10, 90]) {
-      await owner.query(`DELETE FROM telemetry_reading WHERE tenant_id = $1`, [T]);
-      const from = new Date(at.getTime() - days * DAY);
-      for (const s of signals) await readings('I1', s, from, at, 5);
-      await owner.query(`ANALYZE telemetry_reading`);
-      const segments = signals.map((signal) => ({ signal, imei: 'I1', from, to: null }));
-      plans.push(await runTenantSpanning(owner, 'test fixture', (m) => reader.explainLatest(m, T, segments, at)));
-    }
-    const [short, long] = plans.map(rowsRead);
-    expect(short).toBeGreaterThan(0);
-    expect(long).toBe(short);
-    // One row per segment from the newest partition; nothing like the 155,000 rows the
-    // 90-day fixture holds.
-    expect(long).toBeLessThanOrEqual(signals.length);
-    expect(plans[1]).not.toMatch(/Seq Scan on telemetry_reading/);
-  }, 120_000);
-
-  it('partitions outside the bindings are pruned, not merely skipped', async () => {
-    const at = d('2026-10-06T00:00:00Z');
-    await readings('I1', 'a', d('2026-09-15T00:00:00Z'), at);
-    const plan = await runTenantSpanning(owner, 'test fixture', (m) => reader.explainLatest(
-      m, T, [{ signal: 'a', imei: 'I1', from: d('2026-09-15T00:00:00Z'), to: null }], at,
-    ));
-    const named = new Set([...plan.matchAll(/telemetry_reading_(\d{4}_\d{2})/g)].map((m) => m[1]));
-    expect([...named].sort()).toEqual(['2026_09', '2026_10']);
-  });
 });
 
 /**

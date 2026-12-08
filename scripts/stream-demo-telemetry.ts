@@ -32,7 +32,8 @@ import { RecEngineService } from '../src/rec-engine/rec-engine.service';
 import { RecFrameService } from '../src/rec-frame/rec-frame.service';
 import { PredictionService } from '../src/prediction/services/prediction.service';
 import { BaselineService } from '../src/prediction/services/baseline.service';
-import { withTenantId } from '../src/scope/tenant-session';
+import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
 import { ensureSiteTwinDemo, tickSiteTwinDemo } from '../src/site-twin/site-twin-demo';
 
 /**
@@ -142,8 +143,6 @@ function resolveWorkerCommand() {
     args: [stubScript],
   };
 }
-
-let lastEnsuredMonth: string | null = null;
 
 /**
  * Ensures demo setup, forecast declarations, and layout widgets.
@@ -368,12 +367,6 @@ export async function emitSimultaneousTick(ds: DataSource, now: Date, includeQui
 
   const activeMachines = fleet.filter((m) => m.state !== 'quiet' || includeQuiet);
 
-  const currentMonth = now.toISOString().slice(0, 7);
-  if (lastEnsuredMonth !== currentMonth) {
-    await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${currentMonth}-01`]);
-    lastEnsuredMonth = currentMonth;
-  }
-
   const imeis: string[] = [];
   const signals: string[] = [];
   const values: number[] = [];
@@ -426,14 +419,13 @@ export async function emitSimultaneousTick(ds: DataSource, now: Date, includeQui
     units.push('L/h');
   }
 
-  // Single bulk unnest insert across all machines & signals simultaneously
+  // One write for every machine and signal of the tick, to GridDB through the store
+  // (D65). The first copy stands, as ON CONFLICT DO NOTHING did, so a repeated tick adds nothing.
   if (imeis.length > 0) {
-    await ds.query(`
-      INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-      SELECT $1, u.imei, u.signal, u.val, u.unit, $6, $6, 'simulated'
-        FROM unnest($2::text[], $3::text[], $4::double precision[], $5::text[]) AS u(imei, signal, val, unit)
-      ON CONFLICT DO NOTHING
-    `, [DEMO_TENANT, imeis, signals, values, units, now]);
+    await runTenantSpanning(ds, 'stream-demo-telemetry tick', (m) => telemetry.insertReadings(m, imeis.map((imei, i) => ({
+      tenantId: DEMO_TENANT, imei, signal: signals[i], value: values[i], unit: units[i],
+      at: now, receivedAt: now, source: 'simulated',
+    }))));
   }
 
   // Update link health for all equipment

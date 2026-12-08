@@ -12,6 +12,7 @@ import { SignalBindingVersion } from '../src/signal-binding/entities/signal-bind
 import { WorkflowSpec } from '../src/workflow/workflow-spec';
 import { WorkflowService } from '../src/workflow/workflow.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings as storeReadings } from './support/memory-griddb';
 import { withTenantSession } from '../src/scope/tenant-session';
 
 const SS = 'ta-2.0';
@@ -38,9 +39,6 @@ describeDb('QGEN3: The workflow emitter', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    for (const month of ['2026-05-01', '2026-06-01', '2026-07-01', '2026-08-01', '2026-09-01', '2026-10-01']) {
-      await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
-    }
     ds = await createAppDataSource();
 
     workflows = new WorkflowService(ds);
@@ -59,9 +57,10 @@ describeDb('QGEN3: The workflow emitter', () => {
 
   beforeEach(async () => {
     process.env.PROPOSAL_REPLAY_MAX_FIRES = '5';
+    await clearReadings(owner);
     await owner.query(`
       TRUNCATE TABLE "proposal_rule_enablement", "replay_run", "alert_event", "alert_rule", "workflow_layout", "workflow_version",
-        "workflow_definition", "artifact_proposal", "signal_binding_version", "telemetry_reading", "equipment_shift",
+        "workflow_definition", "artifact_proposal", "signal_binding_version", "equipment_shift",
         "client_equipment_class_failure_mode", "client_equipment_class", "equipment_profile" CASCADE`);
 
     // Class with coolant signal
@@ -113,12 +112,11 @@ describeDb('QGEN3: The workflow emitter', () => {
   });
 
   /** Seeds `perDay` readings of coolant at `value` on each of the `days` days before NOW, inside the shift. */
-  const seedReadings = (days: number, perDay: number, value: number, firstDay = 1) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-     SELECT 'acme', 'IMEI-1', $1, $2, ts, ts, 'live' FROM (
-       SELECT $3::timestamptz - make_interval(days => d) + interval '8 hours' + make_interval(mins => k) AS ts
-         FROM generate_series($4::int, $4::int + $5::int - 1) d, generate_series(0, $6::int - 1) k) x`,
-    [COOLANT, value, NOW, firstDay, days, perDay],
+  const seedReadings = (days: number, perDay: number, value: number, firstDay = 1) => storeReadings(owner,
+    Array.from({ length: days }, (_, i) => firstDay + i).flatMap((d) => Array.from({ length: perDay }, (_, k) => {
+      const at = new Date(NOW.getTime() - d * DAY + 8 * 3_600_000 + k * 60_000);
+      return { tenantId: 'acme', imei: 'IMEI-1', signal: COOLANT, value, at, receivedAt: at, source: 'live' };
+    })),
   );
 
   // 1. A failure mode whose signals all have copied templates and are bound on the machine -> proposal compiles, replays, pass, approves, materialises

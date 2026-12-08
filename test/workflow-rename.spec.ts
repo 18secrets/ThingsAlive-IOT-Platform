@@ -5,6 +5,7 @@ import { Severity } from '../src/common/severity';
 import { WorkflowSpec } from '../src/workflow/workflow-spec';
 import { WorkflowService } from '../src/workflow/workflow.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 jest.setTimeout(60_000);
 
@@ -36,8 +37,6 @@ describeDb('renaming a workflow', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    const month = new Date(); month.setUTCDate(1);
-    await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [month.toISOString().slice(0, 10)]);
     ds = await createAppDataSource();
     workflows = new WorkflowService(ds);
   }, 60_000);
@@ -45,7 +44,8 @@ describeDb('renaming a workflow', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE TABLE "alert_event", "alert_rule", "workflow_layout", "workflow_version", "workflow_definition", "client_equipment_class", "equipment_profile", "signal_binding_version", "telemetry_reading" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE TABLE "alert_event", "alert_rule", "workflow_layout", "workflow_version", "workflow_definition", "client_equipment_class", "equipment_profile", "signal_binding_version" CASCADE`);
     await owner.query(
       `INSERT INTO client_equipment_class (tenant_id, slug, name, expected_signals) VALUES ('acme', 'genset', 'Genset', $1::jsonb)`,
       [JSON.stringify([{ signal: COOLANT, unit: 'degC', required: true }])],
@@ -62,10 +62,7 @@ describeDb('renaming a workflow', () => {
        VALUES ('acme', 'ta-2.0', 'GEN-1', $1, $1, '', 'physical', 'IMEI-1', 'ch1', 'degC', '2026-01-01', NULL, true, 'active', 'manual', 'u', '2026-01-01')`,
       [COOLANT],
     );
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-         VALUES ('acme', 'IMEI-1', $1, 90, $2, $2, 'live')`, [COOLANT, new Date(Date.now() - 60_000)],
-    );
+    await seedReadings(owner, [{ tenantId: 'acme', imei: 'IMEI-1', signal: COOLANT, value: 90, at: new Date(Date.now() - 60_000) }]);
   });
 
   it('renames a draft, and the name reads back', async () => {

@@ -1,16 +1,13 @@
 import { Module } from '@nestjs/common';
-import { ARCHIVE_STORAGE, archiveStorageFrom } from './archive-storage';
+import { GriddbModule } from '../griddb/griddb.module';
 import { TelemetryArchiveController } from './telemetry-archive.controller';
-import { TelemetryArchiveScheduler } from './telemetry-archive.scheduler';
 import { TelemetryArchiveService } from './telemetry-archive.service';
 
-/** Telemetry past 90 days, to Parquet and out of the database (task QARCH1, D14). */
+/** The archive log, and the platform's button for GridDB's expiry pass (D14, D65). */
 @Module({
+  imports: [GriddbModule],
   controllers: [TelemetryArchiveController],
-  providers: [
-    { provide: ARCHIVE_STORAGE, useFactory: () => archiveStorageFrom(process.env) },
-    TelemetryArchiveService, TelemetryArchiveScheduler,
-  ],
+  providers: [TelemetryArchiveService],
   exports: [TelemetryArchiveService],
 })
 export class TelemetryArchiveModule {}

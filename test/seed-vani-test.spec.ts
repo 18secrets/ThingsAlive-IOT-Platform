@@ -5,6 +5,7 @@ import {
   VANI_TEST_TENANT, VIBRATION_LIMIT_MM_S, vaniTestReadings,
 } from '../src/database/seeds/seed-vani-test';
 import { createTestDataSource, describeDb } from './db';
+import { memoryGridDb } from './support/memory-griddb';
 
 /**
  * The Vani test client seed (plan Phase 4). It is a script somebody runs by hand, so
@@ -85,9 +86,7 @@ describeDb('seed:vani-test', () => {
       + 'on all of the last 10 readings, reaching 5.25 millimeters per second.',
     );
 
-    const [{ readings }] = await ds.query(
-      `SELECT count(*)::int AS readings FROM telemetry_reading WHERE tenant_id = $1`, [VANI_TEST_TENANT]);
-    expect(readings).toBe(3 * (72 * 6 + 1));
+    expect(memoryGridDb().count(VANI_TEST_TENANT)).toBe(3 * (72 * 6 + 1));
   });
 
   it('does nothing the second time', async () => {

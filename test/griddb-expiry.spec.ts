@@ -6,37 +6,30 @@ import { DataSource } from 'typeorm';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { ArchiveStorage } from '../src/telemetry/archive/archive-storage';
 import { GriddbExpiryService } from '../src/telemetry/griddb/griddb-expiry.service';
-import { containerName, ExpiryStore, MirrorReading, SeriesKey, SeriesRow } from '../src/telemetry/griddb/griddb-store';
+import { containerName, ExpiryStore } from '../src/telemetry/griddb/griddb-store';
 import { NewReading } from '../src/telemetry/store/telemetry-store';
-import { setTelemetryStoreForTests, telemetry } from '../src/telemetry/store/telemetry-store.factory';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
+import { installMemoryGridDb, MemoryGridDb } from './support/memory-griddb';
 import { createAppDataSource, createTestDataSource, describeDb, ensureFixtureMonths, undoMigrationNamed } from './db';
 
-/** GridDB as the expiry sees it: containers to read, count and drop. */
-class MemoryGridDb implements ExpiryStore {
-  containers = new Map<string, Map<number, SeriesRow>>();
-  async ping() {}
-  async write(readings: MirrorReading[]) {
-    for (const r of readings) {
-      const name = containerName(r);
-      const rows = this.containers.get(name) ?? new Map<number, SeriesRow>();
-      rows.set(r.sourceTimestamp.getTime(), { at: r.sourceTimestamp, value: r.value, unit: r.unit, receivedAt: r.receivedAt, source: r.source });
-      this.containers.set(name, rows);
-    }
-    return readings.length;
-  }
-  private rows(key: SeriesKey, month: Date) {
-    return [...(this.containers.get(containerName({ ...key, sourceTimestamp: month }))?.values() ?? [])]
-      .sort((a, b) => a.at.getTime() - b.at.getTime());
-  }
-  async window(key: SeriesKey, month: Date, from: Date, to: Date) { return this.rows(key, month).filter((r) => r.at >= from && r.at <= to); }
-  async newest(key: SeriesKey, month: Date, a: Date, b: Date) { return this.rows(key, month).filter((r) => r.at >= a && r.at <= b).pop() ?? null; }
-  async count(key: SeriesKey, month: Date, before: Date) { return this.rows(key, month).filter((r) => r.at < before).length; }
-  async drop(key: SeriesKey, month: Date) { this.containers.delete(containerName({ ...key, sourceTimestamp: month })); }
-  inMonth(month: Date): number {
-    const tag = `_${month.getUTCFullYear()}_${String(month.getUTCMonth() + 1).padStart(2, '0')}`;
-    return [...this.containers.entries()].filter(([n]) => n.endsWith(tag)).reduce((a, [, c]) => a + c.size, 0);
-  }
-}
+/**
+ * The shared in-memory GridDB, with the two things only the expiry asks of GridDB: a
+ * count to prove an archive by, and a container to drop. Over the same containers, so
+ * what the writers stored is what the expiry counts and drops.
+ */
+const expiryStore = (gd: MemoryGridDb): ExpiryStore => ({
+  ping: () => gd.ping(),
+  write: (readings) => gd.write(readings),
+  window: (key, month, from, to) => gd.window(key, month, from, to),
+  newest: (key, month, a, b) => gd.newest(key, month, a, b),
+  // `at < before`; GridDB's windows are inclusive, readings millisecond-precise.
+  count: async (key, month, before) => (await gd.window(key, month, new Date(0), new Date(before.getTime() - 1))).length,
+  drop: async (key, month) => { gd.containers.delete(containerName({ ...key, sourceTimestamp: month })); },
+});
+
+/** Readings GridDB holds whose own time falls in that UTC month. */
+const inMonth = (gd: MemoryGridDb, month: Date): number =>
+  gd.all().filter((r) => r.at.getUTCFullYear() === month.getUTCFullYear() && r.at.getUTCMonth() === month.getUTCMonth()).length;
 
 /** A bucket on disk that can be told to keep a damaged copy, as verify-then-drop exists for. */
 class DiskStorage implements ArchiveStorage {
@@ -56,7 +49,7 @@ class DiskStorage implements ArchiveStorage {
 /**
  * D14's expiry for GridDB months (D65, QGDB4): export per account, verify by reading the
  * object back, and only then drop the month's containers, with `griddb_expire_month`
- * refusing any drop the archives do not account for. GridDB is the in-memory stand-in
+ * refusing any drop the archives do not account for. GridDB is the shared in-memory stand-in
  * (CI has none); what is proved is the order, the refusals and the database's rule.
  */
 describeDb('griddb expiry', () => {
@@ -74,7 +67,7 @@ describeDb('griddb expiry', () => {
   const reading = (tenantId: string, imei: string, signal: string, when: Date, value = 1): NewReading =>
     ({ tenantId, imei, signal, value, unit: 'A', at: when, receivedAt: when, source: 'live' });
   const write = (rows: NewReading[]) => runTenantSpanning(app, 'test write', (m) => telemetry.insertReadings(m, rows));
-  const service = () => new GriddbExpiryService(app, bucket, gd);
+  const service = () => new GriddbExpiryService(app, bucket, expiryStore(gd));
   const catalog = async (month: Date) => Number((await owner.query(
     `SELECT count(*) AS n FROM telemetry_series_month WHERE month = $1::date`, [month.toISOString().slice(0, 10)]))[0].n);
   const drops = () => owner.query(`SELECT month::text, rows_dropped::int AS rows, containers FROM griddb_month_drop ORDER BY 1`);
@@ -100,9 +93,8 @@ describeDb('griddb expiry', () => {
   }, 60_000);
 
   beforeEach(async () => {
-    gd = new MemoryGridDb();
+    gd = installMemoryGridDb();
     bucket = new DiskStorage();
-    setTelemetryStoreForTests({ TELEMETRY_STORE_READ: 'griddb', TELEMETRY_STORE_WRITE: 'griddb' }, gd);
     await owner.query(`TRUNCATE telemetry_series_month, telemetry_archive, griddb_month_drop`);
     await write([
       ...Array.from({ length: 30 }, (_, i) => reading(ACME, 'IMEI-A', 'vib_x', at(OLD, i * 60), i)),
@@ -114,7 +106,6 @@ describeDb('griddb expiry', () => {
   });
 
   afterAll(async () => {
-    setTelemetryStoreForTests({}, null);
     await app?.destroy();
     await owner?.destroy();
   });
@@ -123,8 +114,8 @@ describeDb('griddb expiry', () => {
     const result = await service().run(NOW);
     expect(result.months.map((m) => [m.month, m.error ?? null])).toEqual([[OLD.toISOString().slice(0, 7), null]]);
     expect(result.months[0].expired).toBe(45);
-    expect(gd.inMonth(OLD)).toBe(0);
-    expect(gd.inMonth(RECENT)).toBe(1);
+    expect(inMonth(gd, OLD)).toBe(0);
+    expect(inMonth(gd, RECENT)).toBe(1);
     expect(await catalog(OLD)).toBe(0);
     expect(await drops()).toEqual([{ month: OLD.toISOString().slice(0, 10), rows: 45, containers: 3 }]);
     const a = await archives();
@@ -151,10 +142,10 @@ describeDb('griddb expiry', () => {
     bucket.damage = true;
     const result = await service().run(NOW);
     expect(result.months[0].error).toMatch(/could not be read back|differs|holds/);
-    expect(gd.inMonth(OLD)).toBe(45);
+    expect(inMonth(gd, OLD)).toBe(45);
     // The drop itself, attempted directly with nothing verified, is refused by the database.
     await expect(service().expireMonth(OLD)).rejects.toThrow(/no verified archive of exactly that many/);
-    expect(gd.inMonth(OLD)).toBe(45);
+    expect(inMonth(gd, OLD)).toBe(45);
     expect(await catalog(OLD)).toBe(3);
     const back = await withTenantId(app, ACME, (m) => telemetry.read(m, ACME, ['IMEI-A'], ['vib_x'], OLD, at(OLD, 60 * 40)));
     expect(back.get('vib_x')).toHaveLength(30);
@@ -166,11 +157,11 @@ describeDb('griddb expiry', () => {
     await s.archiveMonth(OLD, NOW);
     await write([reading(ACME, 'IMEI-A', 'vib_x', at(OLD, 5))]);
     await expect(s.expireMonth(OLD)).rejects.toThrow(/GridDB holds 41 row\(s\) for account acme/);
-    expect(gd.inMonth(OLD)).toBe(46);
+    expect(inMonth(gd, OLD)).toBe(46);
     const again = await s.run(NOW);
     expect(again.months[0].archived).toEqual([{ tenantId: ACME, rows: 41, part: 2 }]);
     expect(again.months[0].expired).toBe(46);
-    expect(gd.inMonth(OLD)).toBe(0);
+    expect(inMonth(gd, OLD)).toBe(0);
   });
 
   describe('griddb_expire_month refuses what the archives do not account for', () => {
@@ -218,29 +209,14 @@ describeDb('griddb expiry', () => {
   it('two passes fired together both settle, and the month is dropped once', async () => {
     const results = await Promise.allSettled([service().run(NOW), service().run(NOW)]);
     expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
-    expect(gd.inMonth(OLD)).toBe(0);
+    expect(inMonth(gd, OLD)).toBe(0);
     expect(await drops()).toEqual([{ month: OLD.toISOString().slice(0, 10), rows: 45, containers: 3 }]);
   });
 
-  it("Postgres's partition drop no longer accepts a GridDB archive as its proof", async () => {
-    await service().archiveMonth(OLD, NOW);
-    // The same month in Postgres, with ACME's 40 readings and only GridDB's archive of them.
-    await runTenantSpanning(app, 'test pg rows', async (m) => {
-      for (let i = 0; i < 40; i++) {
-        await m.query(
-          `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-           VALUES ($1, 'IMEI-A', $2, 1, 'A', $3, $3, 'live')`, [ACME, i < 30 ? 'vib_x' : 'temp', at(OLD, (i % 30) * 60)]);
-      }
-    });
-    await expect(owner.query(`SELECT drop_archived_telemetry_partition($1::date)`, [OLD.toISOString().slice(0, 10)]))
-      .rejects.toThrow(/no verified archive of exactly that many/);
-    await owner.query(`TRUNCATE telemetry_reading`);
-  });
-
   it('does nothing without a bucket', async () => {
-    const off = new GriddbExpiryService(app, { configured: false } as ArchiveStorage, gd);
+    const off = new GriddbExpiryService(app, { configured: false } as ArchiveStorage, expiryStore(gd));
     expect((await off.run(NOW)).status).toBe('not_configured');
-    expect(gd.inMonth(OLD)).toBe(45);
+    expect(inMonth(gd, OLD)).toBe(45);
   });
 
   it('down path: GriddbExpiry1767300000000 removes the expiry and the store column', async () => {

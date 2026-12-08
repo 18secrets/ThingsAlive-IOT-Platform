@@ -12,9 +12,9 @@ import { runTenantSpanning } from '../src/scope/tenant-session';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { OeeService } from '../src/utilization/services/oee.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { seedReadings } from './support/memory-griddb';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -122,10 +122,10 @@ describeDb('the fuel rate KPI is litres over running hours (FU-4)', () => {
         ['engine_running_status', working ? 1 : 0], ['engine_load', working ? 60 : 0],
         ['fuel_level', 50], ['fuel_consumption', working ? 13.2 : 1],
       ] as [string, number][]) {
-        rows.push({ tenantId: 'acme', imei, signal, value, unit: null, sourceTimestamp: new Date(t), receivedAt: new Date(t), source: 'live' as const });
+        rows.push({ tenantId: 'acme', imei, signal, value, unit: null, at: new Date(t), receivedAt: new Date(t), source: 'live' });
       }
     }
-    for (let i = 0; i < rows.length; i += 500) await owner.getRepository(TelemetryReading).save(rows.slice(i, i + 500));
+    await seedReadings(owner, rows);
   }, 60_000);
 
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });

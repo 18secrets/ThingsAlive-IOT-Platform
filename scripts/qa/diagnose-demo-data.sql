@@ -22,10 +22,13 @@ SELECT imei, state, equipment_external_id, assigned_at, updated_at FROM device_i
  WHERE tenant_id = 'demo-construction' AND (equipment_external_id = 'EX-03' OR imei = '358000000000300');
 SELECT signal_key, imei, status, valid_from::date, valid_to::date FROM signal_binding_version
  WHERE tenant_id = 'demo-construction' AND external_id = 'EX-03' ORDER BY signal_key, valid_from;
-SELECT imei, max(source_timestamp) AS latest, count(*) FILTER (WHERE source_timestamp > now() - interval '7 days') AS last_7d
-  FROM telemetry_reading WHERE tenant_id = 'demo-construction' AND imei = '358000000000300' GROUP BY imei;
+-- Readings are in GridDB (D65); the catalog keeps each series' newest reading time, which is
+-- what staleness needs. A count over seven days would need GridDB itself.
+SELECT imei, signal, max(last_at) AS latest, max(last_received_at) AS latest_arrival
+  FROM telemetry_series_month WHERE tenant_id = 'demo-construction' AND imei = '358000000000300'
+ GROUP BY imei, signal ORDER BY signal;
 \echo '== 5. Fleet freshness for comparison: newest reading per fitted logger'
-SELECT d.equipment_external_id, max(t.source_timestamp) AS latest
-  FROM device_inventory d LEFT JOIN telemetry_reading t ON t.imei = d.imei AND t.tenant_id = d.tenant_id AND t.source_timestamp > now() - interval '14 days'
+SELECT d.equipment_external_id, max(t.last_at) AS latest
+  FROM device_inventory d LEFT JOIN telemetry_series_month t ON t.imei = d.imei AND t.tenant_id = d.tenant_id AND t.last_at > now() - interval '14 days'
  WHERE d.tenant_id = 'demo-construction' AND d.state = 'assigned' AND d.equipment_external_id LIKE 'EX-%'
  GROUP BY 1 ORDER BY 1;

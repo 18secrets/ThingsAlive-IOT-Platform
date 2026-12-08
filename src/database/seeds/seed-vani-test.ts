@@ -300,9 +300,6 @@ export async function seedVaniTest(
     );
   });
 
-  for (const month of new Set(readings[0].times.map((t) => t.toISOString().slice(0, 7)))) {
-    await ds.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
-  }
   for (const r of readings) {
     await runTenantSpanning(ds, 'seed:vani-test telemetry', (m) => telemetry.insertReadings(m, r.times.map((t, i) => ({
       tenantId: VANI_TEST_TENANT, imei: VANI_TEST_IMEI, signal: r.signal, value: r.values[i], unit: r.unit,
