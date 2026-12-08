@@ -12,10 +12,10 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { AvailabilityService } from '../src/utilization/services/availability.service';
 import { computeDutyCycle, engineOnIntervals } from '../src/utilization/services/duty-cycle';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -68,10 +68,6 @@ describeDb('QFIX-BASELINE: the operating gate on hand-built machines', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    // The fixtures are pinned to August–September 2026, but the migration only builds
-    // partitions from two months before the day it runs, so a fresh database stops
-    // covering them as the calendar moves on. Build the fixture months explicitly.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-08-01'::date), ensure_telemetry_partition('2026-09-01'::date)`);
     ds = await createAppDataSource();
     evaluator = new KpiEvaluatorService(ds, new SignalBindingService(ds));
   }, 30_000);
@@ -79,7 +75,8 @@ describeDb('QFIX-BASELINE: the operating gate on hand-built machines', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'equipment_shift', 'device_projection',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'equipment_shift', 'device_projection',
       'equipment_profile', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -150,10 +147,10 @@ describeDb('QFIX-BASELINE: the operating gate on hand-built machines', () => {
         { signal: 'engine_running_status', value: on ? 1 : 0, unit: 'state' },
         { signal: 'coolant_temp_c', value: on ? value(t) : PARKED, unit: 'degC' },
       ].map((r) => ({
-        tenantId: 'acme', imei: IMEI, ...r, sourceTimestamp: t, receivedAt: NOW, source: 'live' as const,
+        tenantId: 'acme', imei: IMEI, ...r, at: t, receivedAt: NOW, source: 'live',
       }));
     });
-    for (let i = 0; i < rows.length; i += 500) await owner.getRepository(TelemetryReading).save(rows.slice(i, i + 500));
+    await seedReadings(owner, rows);
     return times;
   };
   const inShift = (t: Date) => t.getUTCHours() >= 6 && t.getUTCHours() < 18;
@@ -164,12 +161,10 @@ describeDb('QFIX-BASELINE: the operating gate on hand-built machines', () => {
     // The current reading sits on the mean, so σ is the ±1 alternation alone.
     const times = await seedHistory(21, inShift, (t) => (t.getTime() === NOW.getTime() - 0.1 * HOUR ? 80 : t.getUTCHours() % 2 ? 81 : 79));
 
-    const parked = await owner.query(
-      `SELECT count(*)::int AS n FROM telemetry_reading WHERE imei = $1 AND signal = 'coolant_temp_c' AND value = $2
-         AND source_timestamp >= $3`,
-      [IMEI, PARKED, new Date(NOW.getTime() - 20 * DAY)],
-    );
-    expect(parked[0].n).toBeGreaterThan(200);
+    const since = new Date(NOW.getTime() - 20 * DAY);
+    const parked = memoryGridDb().all('acme')
+      .filter((r) => r.imei === IMEI && r.signal === 'coolant_temp_c' && r.value === PARKED && r.at >= since);
+    expect(parked.length).toBeGreaterThan(200);
 
     const avg = await evaluator.evaluateOne(scope, EQUIPMENT, 'coolant_avg', NOW);
     const sd = await evaluator.evaluateOne(scope, EQUIPMENT, 'coolant_sd', NOW);
@@ -179,9 +174,9 @@ describeDb('QFIX-BASELINE: the operating gate on hand-built machines', () => {
     expect(point(sd)).toBeLessThanOrEqual(1);
 
     // The same readings, ungated, are what the baseline used to learn from.
-    const all: Reading[] = (await owner.query(
-      `SELECT source_timestamp AS at, value FROM telemetry_reading WHERE imei = $1 AND signal = 'coolant_temp_c'`, [IMEI],
-    )).map((r: any) => ({ at: new Date(r.at), value: Number(r.value) }));
+    const all: Reading[] = memoryGridDb().all('acme')
+      .filter((r) => r.imei === IMEI && r.signal === 'coolant_temp_c')
+      .map((r) => ({ at: r.at, value: Number(r.value) }));
     const ungated = baselineAvg(all, NOW, 20 * 24);
     expect(ungated.established && ungated.value).toBeLessThan(60);
     expect(times.length).toBe(21 * 24 + 1);
@@ -272,6 +267,8 @@ describeDb('QFIX-BASELINE: the seeded demo fleet', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
+    // The schema was just dropped, catalog with it; the hand-built machines' readings must go too.
+    await clearReadings(owner);
     await seedDemo(owner, { now: NOW, env: { SEED_DEMO_ENABLED: 'true' } as NodeJS.ProcessEnv });
     ds = await createAppDataSource();
     evaluator = new KpiEvaluatorService(ds, new SignalBindingService(ds));

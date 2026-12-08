@@ -75,12 +75,6 @@ export class ReadingsImportService {
           + 'Run the plan for each refused line and its reason.',
       });
     }
-    // History lands in months nobody built, so each is built first. The function runs as
-    // its owner (PartitionAsOwner1762200000000), is safe under concurrent callers and
-    // writes no tenant data; the rows themselves go in under RLS below.
-    for (const month of new Set(valid.map((v) => `${v.at.toISOString().slice(0, 7)}-01`))) {
-      await this.ds.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
-    }
     const inserted = await withTenantSession(this.ds, scope, async (m) => {
       let n = 0;
       for (let i = 0; i < valid.length; i += INSERT_CHUNK) {

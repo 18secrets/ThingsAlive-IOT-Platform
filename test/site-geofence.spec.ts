@@ -12,8 +12,8 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const MIGRATION = 'SiteBoundary1758600000000';
@@ -143,7 +143,8 @@ describeDb('QGEO1: boundaries and evaluation', () => {
 
   describe('evaluation', () => {
     const seed = async (withPlant: boolean) => {
-      for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
+      await clearReadings(owner);
+      for (const t of ['signal_binding_version', 'device_projection', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
         await owner.query(`DELETE FROM "${t}"`);
       }
       await owner.getRepository(ClientEquipmentClass).save({
@@ -182,10 +183,10 @@ describeDb('QGEO1: boundaries and evaluation', () => {
       }
       // Hourly positions for 20h, newest 0.1h old: inside for 15h, then outside.
       const readings = Array.from({ length: 20 }, (_, i) => ({ hoursAgo: 19.1 - i, outside: i >= 15 }));
-      await owner.getRepository(TelemetryReading).save(readings.flatMap((r) => (['latitude', 'longitude'] as const).map((signal) => ({
-        tenantId: 'acme', imei: IMEI, signal, unit: 'deg', receivedAt: NOW, source: 'live' as const,
+      await seedReadings(owner, readings.flatMap((r) => (['latitude', 'longitude'] as const).map((signal) => ({
+        tenantId: 'acme', imei: IMEI, signal, unit: 'deg', receivedAt: NOW, source: 'live',
         value: signal === 'latitude' ? (r.outside ? 14 : 12.2) : 77.2,
-        sourceTimestamp: new Date(NOW.getTime() - r.hoursAgo * HOUR),
+        at: new Date(NOW.getTime() - r.hoursAgo * HOUR),
       }))));
     };
 

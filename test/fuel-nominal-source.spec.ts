@@ -9,9 +9,9 @@ import { Plant } from '../src/equipment/entities/plant.entity';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { OeeService } from '../src/utilization/services/oee.service';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, FixtureReading, seedReadings } from './support/memory-griddb';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -109,14 +109,19 @@ describeDb('the nominal says where it came from (FU-5)', () => {
   });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(
-      `TRUNCATE TABLE "breakdown_event", "telemetry_reading", "signal_binding_version", "equipment_shift",
+      `TRUNCATE TABLE "breakdown_event", "signal_binding_version", "equipment_shift",
         "device_projection", "tenant_parameter", "equipment_profile", "plant", "equipment_class_profile" CASCADE`,
     );
   });
 
-  /** One machine of the class, bound and scheduled 06:00–16:00 Monday, burning 15 L/h all shift. */
-  const worked = async (id: string) => {
+  /**
+   * One machine of the class, bound and scheduled 06:00–16:00 Monday, burning 15 L/h all
+   * shift. `silent` signals stay bound but never report: GridDB has no delete, so a
+   * signal with no readings is written that way rather than removed afterwards.
+   */
+  const worked = async (id: string, silent: string[] = []) => {
     const plantId = (await owner.getRepository(Plant).save(owner.getRepository(Plant).create({
       tenantId: 'acme', code: `p-${id}`, name: 'North', status: 'active',
     }))).id;
@@ -142,13 +147,13 @@ describeDb('the nominal says where it came from (FU-5)', () => {
       days: [1] as any, timeZone: 'UTC', status: 'active', // eslint-disable-line @typescript-eslint/no-explicit-any
       scoredThrough: null, arrivalsThrough: null, createdBy: 'u', updatedBy: 'u',
     });
-    const rows = [];
+    const rows: FixtureReading[] = [];
     for (let t = at(6); t < at(16); t += 5 * MIN) {
       for (const [signal, value] of [['engine_running_status', 1], ['engine_load', 60], ['fuel_level', 50], ['fuel_consumption', 15]] as [string, number][]) {
-        rows.push({ tenantId: 'acme', imei, signal, value, unit: null, sourceTimestamp: new Date(t), receivedAt: new Date(t), source: 'live' as const });
+        if (!silent.includes(signal)) rows.push({ tenantId: 'acme', imei, signal, value, at: new Date(t) });
       }
     }
-    for (let i = 0; i < rows.length; i += 500) await owner.getRepository(TelemetryReading).save(rows.slice(i, i + 500));
+    await seedReadings(owner, rows);
     return profile;
   };
   const day = (id: string) => oee.forEquipment(scope, { sourceSystem: SRC, externalId: id }, 'day', new Date(MONDAY), new Date(MONDAY + DAY));
@@ -174,8 +179,7 @@ describeDb('the nominal says where it came from (FU-5)', () => {
 
   it('when Quality cannot be computed, the nominal and its origin are still said', async () => {
     await klass();
-    await worked('3100092');
-    await owner.query(`DELETE FROM "telemetry_reading" WHERE "signal" = 'fuel_consumption'`);
+    await worked('3100092', ['fuel_consumption']);
     const { quality } = await day('3100092');
     expect(quality).toMatchObject({ value: null, readiness: 'blocked', reason: 'stale', nominalFuelPerHour: 15 });
     expect(quality.nominalOrigin).toMatchObject({ kind: 'library', className: 'Shutter Converter' });

@@ -7,10 +7,10 @@ import { DeviceProjection } from '../../src/projection/entities/device-projectio
 import { EquipmentProjection } from '../../src/projection/entities/equipment-projection.entity';
 import { SensorMapProjection } from '../../src/projection/entities/sensor-map-projection.entity';
 import { TenantMap } from '../../src/projection/entities/tenant-map.entity';
-import { TelemetryReading } from '../../src/telemetry/telemetry-reading.entity';
 import { runTenantSpanning } from '../../src/scope/tenant-session';
 import { CopyOnGrantService } from '../../src/client-catalog/services/copy-on-grant.service';
 import { bindProjectedDevice } from '../bind-projected-devices';
+import { seedReadingsIn } from '../support/memory-griddb';
 
 /**
  * A fleet shaped to exercise every answer the recommendation engine can give.
@@ -214,23 +214,11 @@ async function upsertAsset(m: EntityManager, asset: AssetSpec, now: Date): Promi
   // One reading at the far end of the window. Enough to establish when data began,
   // which is all the recommendation engine reads — it counts history, not samples.
   const at = new Date(now.getTime() - asset.firstReadingDaysAgo * 86_400_000);
-  const readings = m.getRepository(TelemetryReading);
-  const existing = await readings.findOne({
-    where: { imei, signal: 'fuel_level_pct', sourceTimestamp: at },
-  });
-  if (!existing) {
-    // Demo history reaches back up to 400 days (task QPART1) — well outside
-    // whatever buffer the telemetry_reading migration built at deploy time. A real
-    // backfill would face the identical gap; this is that backfill's own case.
-    //
-    // A literal 'YYYY-MM-DD' string, not the Date itself: cast to ::date, a Date
-    // is interpreted in the session's timezone, which can silently roll it back
-    // to the previous month whenever `at` falls near midnight UTC on the 1st.
-    const atDate = `${at.getUTCFullYear()}-${String(at.getUTCMonth() + 1).padStart(2, '0')}-${String(at.getUTCDate()).padStart(2, '0')}`;
-    await m.query(`SELECT ensure_telemetry_partition($1::date)`, [atDate]);
-    await readings.save(readings.create({
-      tenantId: TENANT, imei, signal: 'fuel_level_pct', value: 72, unit: '%',
-      sourceTimestamp: at, receivedAt: at, source: 'simulated',
-    }));
-  }
+  // Demo history reaches back up to 400 days (task QPART1). The store writes the
+  // catalog month for it, and a reading already held keeps its first copy, so a second
+  // run of the fixture adds nothing.
+  await seedReadingsIn(m, [{
+    tenantId: TENANT, imei, signal: 'fuel_level_pct', value: 72, unit: '%',
+    at, receivedAt: at, source: 'simulated',
+  }]);
 }

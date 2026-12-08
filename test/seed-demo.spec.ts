@@ -17,8 +17,10 @@ import { PageService } from '../src/page/page.service';
 import { FailureModeRow, ReadinessRow } from '../src/page/page-widgets';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { AvailabilityService } from '../src/utilization/services/availability.service';
-import { withTenantId } from '../src/scope/tenant-session';
+import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { memoryGridDb } from './support/memory-griddb';
 
 const MIGRATION = 'SeedOnlyClass1758900000000';
 /** A Tuesday, 12:30 in Pune: mid-shift, so "running now" is true for the demo. */
@@ -106,12 +108,11 @@ describeDb('seed:demo', () => {
     expect(stale).toEqual([{ s: STALE_AFTER_SECONDS }]);
     expect(STALE_AFTER_SECONDS).toBe(6 * CADENCE_SECONDS);
     // And the telemetry really arrives at that cadence.
-    const [{ gap }] = await owner.query(
-      `SELECT EXTRACT(EPOCH FROM max(d))::int AS gap FROM (
-         SELECT source_timestamp - lag(source_timestamp) OVER (ORDER BY source_timestamp) AS d
-           FROM telemetry_reading WHERE tenant_id = $1 AND imei LIKE '%0100' AND signal = 'engine_coolant_temperature') g`,
-      [DEMO_TENANT],
-    );
+    const ats = memoryGridDb().all(DEMO_TENANT)
+      .filter((x) => x.imei.endsWith('0100') && x.signal === 'engine_coolant_temperature')
+      .map((x) => x.at.getTime()).sort((a, b) => a - b);
+    expect(ats.length).toBeGreaterThan(1);
+    const gap = Math.max(...ats.slice(1).map((t, i) => t - ats[i])) / 1000;
     expect(gap).toBe(CADENCE_SECONDS);
   });
 
@@ -145,11 +146,10 @@ describeDb('seed:demo', () => {
     const healthy = await kpis('EX-01');
     expect(trending.get('avg_coolant_temp')!.readiness).toBe('ready');
     expect(recentMean(trending.get('coolant_vs_baseline')!)).toBeGreaterThan(recentMean(healthy.get('coolant_vs_baseline')!) + 0.3);
-    const [{ max }] = await owner.query(
-      `SELECT max(value) AS max FROM telemetry_reading WHERE tenant_id = $1 AND signal = 'engine_coolant_temperature' AND imei LIKE '%0200'`,
-      [DEMO_TENANT],
-    );
-    expect(Number(max)).toBeLessThan(105);
+    const coolant = memoryGridDb().all(DEMO_TENANT)
+      .filter((x) => x.signal === 'engine_coolant_temperature' && x.imei.endsWith('0200')).map((x) => x.value);
+    expect(coolant.length).toBeGreaterThan(0);
+    expect(Math.max(...coolant)).toBeLessThan(105);
     expect(await openAlertsOn('EX-02')).toEqual([]);
   });
 
@@ -277,8 +277,15 @@ describeDb('seed:demo', () => {
          VALUES ('acme', 'iot-platform-1', 'DG-1', 'standard', '{}'::jsonb, 'u', 'Not the demo')`,
     );
 
+    const imeis = DEMO_MACHINES.map(imeiOf);
     const removed = await resetDemo(owner, ENABLED);
-    expect(removed.telemetry_reading).toBeGreaterThan(100_000);
+    // Readings are GridDB's (D65). The catalog going is not enough: a reseed's catalog
+    // spans the same months and would read the old seed's readings back.
+    expect(removed.telemetry_series_month).toBeGreaterThan(0);
+    const after = await runTenantSpanning(owner, 'test read', (m) => telemetry.read(
+      m, DEMO_TENANT, imeis, ['engine_coolant_temperature', 'engine_running_status'], new Date(0), NOW));
+    expect([...after.values()].flat()).toEqual([]);
+    expect(memoryGridDb().count(DEMO_TENANT)).toBe(0);
     expect(removed.equipment_class_profile).toBe(1);
     expect(await countDemoRows(owner)).toEqual({});
     expect(await owner.query(`SELECT count(*)::int AS n FROM equipment_profile WHERE tenant_id = 'acme'`)).toEqual([{ n: 1 }]);
@@ -298,15 +305,12 @@ describeDb('seed:demo', () => {
     await resetDemo(owner, ENABLED);
     await seedDemo(owner, { now: parkedHour, env: ENABLED });
     const ex03 = DEMO_MACHINES.find((m) => m.externalId === 'EX-03')!;
-    const breach: { ts: Date; value: number; running: number }[] = await owner.query(
-      `SELECT c.source_timestamp AS ts, c.value, r.value AS running
-         FROM telemetry_reading c
-         JOIN telemetry_reading r ON r.tenant_id = c.tenant_id AND r.imei = c.imei
-                                 AND r.signal = 'engine_running_status' AND r.source_timestamp = c.source_timestamp
-        WHERE c.tenant_id = $1 AND c.imei = $2 AND c.signal = 'engine_coolant_temperature' AND c.value > 97
-        ORDER BY c.source_timestamp`,
-      [DEMO_TENANT, imeiOf(ex03)],
-    );
+    // Through the store, so only what this seed's catalog points at is read.
+    const rows = await runTenantSpanning(owner, 'test read', (m) => telemetry.deviceWindow<{ signal: string; value: number; at: Date }>(
+      m, DEMO_TENANT, imeiOf(ex03), new Date(0), parkedHour));
+    const running = new Map(rows.filter((x) => x.signal === 'engine_running_status').map((x) => [x.at.getTime(), x.value]));
+    const breach = rows.filter((x) => x.signal === 'engine_coolant_temperature' && x.value > 97)
+      .map((x) => ({ ts: x.at, value: x.value, running: running.get(x.at.getTime()) }));
     expect(breach.map((b) => Number(b.value))).toEqual(BREACH_TAIL);
     // Every one taken with the engine running, inside Tuesday's shift (08:00–18:00 IST).
     expect(breach.every((b) => Number(b.running) === 1)).toBe(true);

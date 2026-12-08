@@ -14,6 +14,7 @@ import { RecEngineService } from '../src/rec-engine/rec-engine.service';
 import { runTenantSpanning, withEvalSession } from '../src/scope/tenant-session';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'EvaluationReplayReads1761600000000';
 const HOUR = 3_600_000;
@@ -56,8 +57,9 @@ describeDb('evaluation: the recommendation replay', () => {
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "eval_result", "eval_run", "rec_frame", "rec_evidence_bundle", "telemetry_reading", "signal_binding_version",
+      TRUNCATE TABLE "eval_result", "eval_run", "rec_frame", "rec_evidence_bundle", "signal_binding_version",
         "alert_event", "alert_rule", "work_order", "equipment_service_record", "incident",
         "client_equipment_class_recommendation", "client_equipment_class_failure_mode", "client_equipment_class",
         "equipment_profile", "equipment_class_sensor_requirement", "equipment_class_profile"
@@ -112,12 +114,9 @@ describeDb('evaluation: the recommendation replay', () => {
         });
       }
     });
-    for (const at of [T1, T2, TO.getTime()]) {
-      for (const s of SIGNALS) {
-        await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-          VALUES ($1, $2, $3, 50, 'u', $4, $4, 'live')`, [tenant, imei, s, new Date(at - 60_000)]);
-      }
-    }
+    await seedReadings(owner, [T1, T2, TO.getTime()].flatMap((at) => SIGNALS.map((s) => ({
+      tenantId: tenant, imei, signal: s, value: 50, unit: 'u', at: new Date(at - 60_000),
+    }))));
   };
 
   const seedAlert = async (externalId: string, signal: string, firedAt: number, resolvedAt: number | null = null, tenant = 'acme') => {
@@ -276,8 +275,7 @@ describeDb('evaluation: the recommendation replay', () => {
 
   it('12. a run over simulated telemetry is labelled seeded, even when asked to be real', async () => {
     await seedAccount(); await seedMachine('DG-1');
-    await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-      VALUES ('acme', 'sim', 'coolant_temp', 1, 'u', $1, $1, 'simulated')`, [new Date(T1)]);
+    await seedReadings(owner, [{ tenantId: 'acme', imei: 'sim', signal: 'coolant_temp', value: 1, unit: 'u', at: new Date(T1), source: 'simulated' }]);
     const s = await replay.run({ dataset: 'real', from: FROM, to: TO });
     const r = await runRow(s.runId);
     expect(r.dataset).toBe('seeded');

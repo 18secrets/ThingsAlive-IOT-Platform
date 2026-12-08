@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 const MIGRATION = 'MotorDeviceFaults1766400000000';
 const DEVICE = '862360079349887';
@@ -64,7 +65,8 @@ describeDb('motor device faults: the firmware\'s own codes, per record', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory" CASCADE`);
     await owner.query(`INSERT INTO "device_inventory" ("imei", "tenant_id", "state") VALUES ($1, 'motors', 'assigned')`, [DEVICE]);
   });
 
@@ -99,8 +101,7 @@ describeDb('motor device faults: the firmware\'s own codes, per record', () => {
   it('readings carrying a fault list still become telemetry', async () => {
     await store(() => ['P101']);
     await motors.processPending(NOW);
-    const [{ n }] = await owner.query(
-      `SELECT count(*)::int AS n FROM telemetry_reading WHERE imei = $1 AND signal = 'supply_voltage'`, [DEVICE]);
+    const n = memoryGridDb().all().filter((r) => r.imei === DEVICE && r.signal === 'supply_voltage').length;
     expect(n).toBe(1);
   });
 

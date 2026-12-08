@@ -8,8 +8,8 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const SIGNALS = [{ signal: 'coolant_temp_c', unit: 'degC' }, { signal: 'oil_pressure_kpa', unit: 'kPa' }];
@@ -99,9 +99,9 @@ describeDb('a plan stored before the rule', () => {
       expectedPeriodSeconds: 12 * 3600, isPrimary: true, status: 'active',
       discoveredFrom: null, discoveredBy: 'manual', approvedBy: 'u-master', approvedAt: NOW,
     });
-    await owner.getRepository(TelemetryReading).save([0.2, 0.1].map((h) => ({
+    await seedReadings(owner, [0.2, 0.1].map((h) => ({
       tenantId: 'acme', imei: IMEI, signal: 'coolant_temp_c', value: 80, unit: 'degC',
-      sourceTimestamp: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live' as const,
+      at: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live',
     })));
   }, 30_000);
 

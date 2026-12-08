@@ -11,8 +11,7 @@ import { TelemetryArchive } from '../archive/telemetry-archive.entity';
 import {
   ARCHIVE_FIELDS, ARCHIVE_SCHEMA, ArchiveRow, canonicalArchiveRow, checkArchiveObject, hotDays, nextPart,
 } from '../archive/telemetry-archive.service';
-import { GRIDDB_WRITE_STORE } from './griddb-mirror.service';
-import { containerName, ExpiryStore, SeriesKey } from './griddb-store';
+import { containerName, ExpiryStore, GRIDDB_WRITE_STORE, SeriesKey } from './griddb-store';
 
 const DAY = 86_400_000;
 const monthKey = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;

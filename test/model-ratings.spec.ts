@@ -14,8 +14,8 @@ import { ParameterService } from '../src/parameters/services/parameter.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'ModelRatings1763700000000';
 const HOUR = 3_600_000;
@@ -64,7 +64,8 @@ describeDb('D57: model ratings', () => {
 
   beforeEach(async () => {
     await owner.query(`TRUNCATE "tenant_parameter"`);
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection', 'equipment_model', 'equipment_profile',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'device_projection', 'equipment_model', 'equipment_profile',
       'client_equipment_template_rating', 'client_equipment_template', 'equipment_template_rating',
       'equipment_template', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
@@ -217,9 +218,9 @@ describeDb('D57: model ratings', () => {
         targetDirection: 'none', comparisonBasis: 'none', aggregationWindow: '24h', chartType: 'none',
         templateVersion: 1, copiedAt: NOW, status: 'active', updatedBy: 'u-master',
       });
-      await owner.getRepository(TelemetryReading).save([5.5, 5.5].map((value, i) => ({
+      await seedReadings(owner, [5.5, 5.5].map((value, i) => ({
         tenantId: 'acme', imei: IMEI, signal: 'motor_current', value, unit: 'A',
-        sourceTimestamp: new Date(NOW.getTime() - (2 - i) * 0.1 * HOUR), receivedAt: NOW, source: 'live' as const,
+        at: new Date(NOW.getTime() - (2 - i) * 0.1 * HOUR), receivedAt: NOW, source: 'live',
       })));
     };
 

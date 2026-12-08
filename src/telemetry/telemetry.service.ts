@@ -14,24 +14,19 @@ export interface IngestResult {
 }
 
 /**
- * How far back an ingest will build a partition for, rather than refuse the
- * reading (task QPART1). This bound does two jobs: it keeps a reconnecting
- * logger's backlog and the legacy backfill (months, sometimes years, of real
- * history) landing correctly, and it stops a device with a broken clock reporting
- * the year 2000 from creating a few hundred empty partitions nobody asked for.
- * `telemetry_reading` migrated on a 12-months-ahead, 2-months-behind buffer, and
- * the daily maintenance task only ever extends forward — neither covers a reading
- * dated further back than this on its own.
+ * How far back an ingest accepts a reading, rather than refuse it (task QPART1). It
+ * keeps a reconnecting logger's backlog and the legacy backfill (months, sometimes
+ * years, of real history) landing, and stops a device with a broken clock reporting
+ * the year 2000 from opening GridDB containers nobody asked for, one per series per month.
  */
 export const MAX_BACKFILL_MONTHS = 24;
 
 /**
  * Ingest for readings, idempotent by design (task P1-44).
  *
- * The dedupe key is (imei, signal, source_timestamp) and it is enforced by the
- * database, not by a check-then-insert: two workers consuming the same queue would
- * both pass a check and both insert. ON CONFLICT DO NOTHING lets the constraint be
- * the arbiter, and a duplicate becomes a counted no-op instead of a second row.
+ * The dedupe key is (imei, signal, source_timestamp). Two workers consuming the same
+ * queue would both pass a bare check and both write, so the store decides under each
+ * container's lock, and a duplicate becomes a counted no-op instead of a second write.
  */
 @Injectable()
 export class TelemetryService {
@@ -101,7 +96,7 @@ export class TelemetryService {
             externalId: r.imei,
             reason: `Reading for ${r.imei}/${r.signal} is dated ${sourceTimestamp.toISOString()}, `
               + `more than ${MAX_BACKFILL_MONTHS} months before it arrived — refused rather than `
-              + 'building it a partition, since a value this old is more likely a clock fault '
+              + 'storing it, since a value this old is more likely a clock fault '
               + 'than a backfill.',
             payload: r as unknown as Record<string, unknown>,
           }),
@@ -124,23 +119,7 @@ export class TelemetryService {
 
     if (!rows.length) return result;
 
-    // Forward is already covered by the migration's own buffer and the daily
-    // maintenance task; this is what makes an older month — a reconnecting
-    // logger's backlog, the legacy backfill — land correctly without waiting on
-    // either of those.
-    //
-    // A literal 'YYYY-MM-01' string, not a JS Date object: a Date cast to ::date
-    // is interpreted in the session's own timezone, and this table's session sets
-    // none — midnight UTC on the 1st becomes the last day of the *previous* month
-    // wherever the server's local zone sits behind UTC, silently building the wrong
-    // partition every time.
-    const months = new Set(rows.map((r) =>
-      `${r.at.getUTCFullYear()}-${String(r.at.getUTCMonth() + 1).padStart(2, '0')}-01`));
-    for (const month of months) {
-      await m.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
-    }
-
-    // The first copy stands: Postgres's unique index, or GridDB's read under the container lock.
+    // The first copy stands: GridDB's read under the container lock decides.
     result.accepted = await telemetry.insertReadings(m, rows);
     result.duplicates = rows.length - result.accepted;
     if (result.duplicates) {

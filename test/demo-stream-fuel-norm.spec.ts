@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { CADENCE_SECONDS, DEMO_TENANT, running, seedDemo, topUpDemo } from '../src/database/seeds/seed-demo';
 import { createTestDataSource, describeDb } from './db';
+import { memoryGridDb, seedReadings } from './support/memory-griddb';
 
 /** A Tuesday, 12:30 in Pune — the seed's own test clock. */
 const SEEDED = new Date('2026-10-06T07:00:00.000Z');
@@ -34,17 +35,13 @@ describeDb('seed:demo top-up burns fuel at the class norm', () => {
          origin, imei, canonical_unit, valid_from, is_primary, status, expected_period_seconds)
        VALUES ($1, $2, $3, 'fuel_consumption', 'fuel_consumption', '', 'physical', $4, 'L/h', '2026-01-01T00:00:00Z', true, 'active', 600)`,
       [DEMO_TENANT, SS, externalId, imei]);
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       VALUES ($1, $2, 'fuel_consumption', 3, 'L/h', $3, $3, 'simulated')`,
-      [DEMO_TENANT, imei, STOPPED]);
+    await seedReadings(owner, [{
+      tenantId: DEMO_TENANT, imei, signal: 'fuel_consumption', value: 3, unit: 'L/h', at: STOPPED, source: 'simulated',
+    }]);
   };
-  const streamed = async (imei: string) => (await owner.query(
-    `SELECT source_timestamp AS at, value FROM telemetry_reading
-      WHERE tenant_id = $1 AND imei = $2 AND signal = 'fuel_consumption' AND source_timestamp > $3
-      ORDER BY source_timestamp`,
-    [DEMO_TENANT, imei, STOPPED],
-  )).map((r: { at: Date; value: string }) => ({ at: new Date(r.at).getTime(), value: Number(r.value) }));
+  const streamed = async (imei: string) => memoryGridDb().all(DEMO_TENANT)
+    .filter((r) => r.imei === imei && r.signal === 'fuel_consumption' && r.at > STOPPED)
+    .map((r) => ({ at: r.at.getTime(), value: r.value }));
 
   beforeAll(async () => {
     owner = await createTestDataSource();

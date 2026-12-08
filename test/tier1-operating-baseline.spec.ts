@@ -5,6 +5,7 @@ import { BaselineService } from '../src/prediction/services/baseline.service';
 import { PredictionService } from '../src/prediction/services/prediction.service';
 import { scoreTier1 } from '../src/prediction/services/tier1';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, FixtureReading, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -61,10 +62,6 @@ describeDb('Tier 1 baseline over operating hours', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    // The fixtures are pinned to August–September 2026, but the migration only builds
-    // partitions from two months before the day it runs, so a fresh database stops
-    // covering them as the calendar moves on. Build the fixture months explicitly.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-08-01'::date), ensure_telemetry_partition('2026-09-01'::date)`);
     ds = await createAppDataSource();
     baselines = new BaselineService(ds);
     predictions = new PredictionService(ds);
@@ -88,17 +85,15 @@ describeDb('Tier 1 baseline over operating hours', () => {
       await owner.query(`INSERT INTO equipment_shift (tenant_id, source_system, external_id, name, start_minute, end_minute, days, time_zone, status)
         VALUES ('acme', $1, $2, 'Day', 480, 1080, '{0,1,2,3,4,5,6}', 'UTC', 'active')`, [SS, ext]);
     }
-    const rows: unknown[][] = [];
+    const rows: FixtureReading[] = [];
     let i = 0;
     for (let t = NOW.getTime() - 20 * DAY; t <= NOW.getTime(); t += 30 * 60_000, i++) {
       const on = inShift(t) && !opts.parkedAllWindow;
-      rows.push([`${ext}-imei`, 'coolant', (on ? 84 : 34) + (i % 2 === 0 ? -1 : 1), new Date(t)]);
-      if (opts.engineState) rows.push([`${ext}-imei`, 'engine_running_status', on ? 1 : 0, new Date(t)]);
+      const at = new Date(t);
+      rows.push({ tenantId: 'acme', imei: `${ext}-imei`, signal: 'coolant', value: (on ? 84 : 34) + (i % 2 === 0 ? -1 : 1), unit: 'u', at });
+      if (opts.engineState) rows.push({ tenantId: 'acme', imei: `${ext}-imei`, signal: 'engine_running_status', value: on ? 1 : 0, unit: 'u', at });
     }
-    await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-      SELECT 'acme', imei, signal, value, 'u', ts, ts, 'live'
-        FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[]) AS r(imei, signal, value, ts)`,
-    [rows.map((r) => r[0]), rows.map((r) => r[1]), rows.map((r) => r[2]), rows.map((r) => (r[3] as Date).toISOString())]);
+    await seedReadings(owner, rows);
   };
 
   const scenario = async (ext: string) => {
@@ -111,15 +106,15 @@ describeDb('Tier 1 baseline over operating hours', () => {
       VALUES ('acme', $1, $2, 'coolant-drift', 'active')`, [SS, ext]);
   };
 
-  const reading = (ext: string, signal: string, value: number, at: Date) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     VALUES ('acme', $1, $2, $3, 'u', $4, $4, 'live')`, [`${ext}-imei`, signal, value, at]);
+  const reading = (ext: string, signal: string, value: number, at: Date) =>
+    seedReadings(owner, [{ tenantId: 'acme', imei: `${ext}-imei`, signal, value, unit: 'u', at }]);
 
   const coolantBaseline = async (ext: string) =>
     (await baselines.refresh(acme, { sourceSystem: SS, externalId: ext }, 30, NOW)).find((b) => b.signal === 'coolant');
 
   beforeEach(async () => {
-    for (const t of ['prediction', 'prediction_baseline', 'telemetry_reading', 'equipment_scenario', 'client_scenario',
+    await clearReadings(owner);
+    for (const t of ['prediction', 'prediction_baseline', 'equipment_scenario', 'client_scenario',
       'equipment_shift', 'signal_binding_version', 'equipment_profile']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -131,8 +126,8 @@ describeDb('Tier 1 baseline over operating hours', () => {
     expect(Number(b!.mean)).toBeCloseTo(84, 0);
     expect(Number(b!.stddev)).toBeLessThan(1.1);
     // Twenty in-shift readings a day, twenty days; none of the parked ones.
-    const [{ n }] = await owner.query(`SELECT count(*)::int AS n FROM telemetry_reading
-      WHERE imei = 'RUN-imei' AND signal = 'coolant' AND extract(hour FROM source_timestamp AT TIME ZONE 'UTC') BETWEEN 8 AND 17`);
+    const n = memoryGridDb().all('acme')
+      .filter((r) => r.imei === 'RUN-imei' && r.signal === 'coolant' && r.at.getUTCHours() >= 8 && r.at.getUTCHours() <= 17).length;
     expect(b!.sampleCount).toBe(n);
   });
 

@@ -18,8 +18,8 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const MIGRATION = 'SignalStates1758510000000';
@@ -191,7 +191,8 @@ describeDb('QCAT1: vocabulary, publish and evaluation', () => {
 
   describe('evaluation', () => {
     const seed = async (plan: unknown) => {
-      for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
+      await clearReadings(owner);
+      for (const t of ['signal_binding_version', 'device_projection', 'equipment_profile', 'client_formula', 'client_equipment_class']) {
         await owner.query(`DELETE FROM "${t}"`);
       }
       await owner.getRepository(ClientEquipmentClass).save({
@@ -226,9 +227,9 @@ describeDb('QCAT1: vocabulary, publish and evaluation', () => {
       // Hourly, the newest 0.1h old so the signal is fresh: idle for the first six
       // readings (6h), working after. Known time runs from the first reading, 23.1h
       // before NOW, to the window's end.
-      await owner.getRepository(TelemetryReading).save(Array.from({ length: 24 }, (_, i) => ({
+      await seedReadings(owner, Array.from({ length: 24 }, (_, i) => ({
         tenantId: 'acme', imei: IMEI, signal: 'utilization_status', value: i < 6 ? 1 : 2, unit: 'dimensionless',
-        sourceTimestamp: new Date(NOW.getTime() - (23.1 - i) * HOUR), receivedAt: NOW, source: 'live' as const,
+        at: new Date(NOW.getTime() - (23.1 - i) * HOUR), receivedAt: NOW, source: 'live',
       })));
     };
 

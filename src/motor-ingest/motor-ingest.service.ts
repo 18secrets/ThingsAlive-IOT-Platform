@@ -387,8 +387,6 @@ export class MotorIngestService {
    */
   private async writeMinutes(m: EntityManager, deviceId: string, readingAts: Date[], now: Date, owner: Owner): Promise<void> {
     const minutes = [...new Set(readingAts.map((t) => Math.floor(t.getTime() / 60_000) * 60_000))].sort((a, b) => a - b);
-    const months = new Set(minutes.map((t) => new Date(t).toISOString().slice(0, 7) + '-01'));
-    for (const month of months) await m.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
 
     const select = MINUTE_SIGNALS.map((s, i) => `${s.expr} AS "s${i}"`).join(', ');
     const rows: { minute: Date; [k: string]: unknown }[] = await m.query(
@@ -572,7 +570,6 @@ export class MotorIngestService {
           readings.push({ tenantId: owner.tenant_id, imei: u.device_id, signal, value, unit: 'records', at: minute, receivedAt: now, source: 'live' });
         }
         if (readings.length) {
-          await m.query(`SELECT ensure_telemetry_partition($1::date)`, [minute.toISOString().slice(0, 7) + '-01']);
           // Two uploads in one minute: the minute's growth is their sum, not the last one's.
           await store.addToMinutes(m, readings);
         }

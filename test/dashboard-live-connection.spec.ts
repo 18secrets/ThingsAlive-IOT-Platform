@@ -14,6 +14,7 @@ import { TelemetryService } from '../src/telemetry/telemetry.service';
 import { UtilizationService } from '../src/utilization/services/utilization.service';
 import { PredictionWorkRaiser } from '../src/work/services/prediction-work-raiser.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const IST = 'Asia/Kolkata';
 // 06:00–14:00 Kolkata is 00:30–08:30 UTC, so the 14th's window closed before NOW.
@@ -59,9 +60,6 @@ describeDb('the dashboard connection of a motor logger that went quiet', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    // The fixtures are pinned to September 2026; the migration only builds partitions from
-    // two months before the day it runs.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-09-01'::date)`);
     ds = await createAppDataSource();
     shifts = new ShiftService(ds);
     health = new DeviceHealthService(ds);
@@ -78,8 +76,9 @@ describeDb('the dashboard connection of a motor logger that went quiet', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     for (const t of ['causal_chain', 'device_link_health', 'utilization_shift', 'shift_run', 'prediction',
-      'telemetry_reading', 'motor_upload_log', 'sensor_map_projection', 'device_projection', 'equipment_shift',
+      'motor_upload_log', 'sensor_map_projection', 'device_projection', 'equipment_shift',
       'signal_binding_version', 'equipment_placement_event', 'equipment_profile', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -103,11 +102,13 @@ describeDb('the dashboard connection of a motor logger that went quiet', () => {
      VALUES ($1, $2, 1, 60, 60, 60, $3)`, [imei, `${imei}-1-60`, at]);
 
   /** One reading a minute across the 14th's window, arriving at `arrived`. */
-  const reported = (imei: string, arrived: Date) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     SELECT 'acme', $1, 'supply_voltage', 231, 'V', ts, $2, 'live'
-       FROM generate_series('2026-09-14T00:31:00Z'::timestamptz, '2026-09-14T08:29:00Z'::timestamptz, interval '1 minute') ts`,
-    [imei, arrived]);
+  const reported = (imei: string, arrived: Date) => {
+    const rows = [];
+    for (let t = Date.parse('2026-09-14T00:31:00Z'); t <= Date.parse('2026-09-14T08:29:00Z'); t += 60_000) {
+      rows.push({ tenantId: 'acme', imei, signal: 'supply_voltage', value: 231, unit: 'V', at: new Date(t), receivedAt: arrived });
+    }
+    return seedReadings(owner, rows);
+  };
 
   /** The existing platform maps this logger on PUMP-7: its readings could be waiting there. */
   const knownUpstream = async (imei: string) => {

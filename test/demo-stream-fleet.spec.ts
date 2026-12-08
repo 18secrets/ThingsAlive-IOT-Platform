@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { CADENCE_SECONDS, DEMO_TENANT, seedDemo, topUpDemo } from '../src/database/seeds/seed-demo';
 import { createTestDataSource, describeDb } from './db';
+import { memoryGridDb, seedReadings } from './support/memory-griddb';
 
 /** A Tuesday, 12:30 in Pune — the seed's own test clock. */
 const SEEDED = new Date('2026-10-06T07:00:00.000Z');
@@ -25,15 +26,11 @@ describeDb('seed:demo top-up continues the onboarded fleet', () => {
        origin, imei, canonical_unit, valid_from, valid_to, is_primary, status, expected_period_seconds)
      VALUES ($1, $2, $3, $4, $4, '', 'physical', $5, 'u', '2026-01-01T00:00:00Z', $6, true, 'active', 600)`,
     [DEMO_TENANT, SS, externalId, signal, imei, validTo]);
-  const reading = (imei: string, signal: string, value: number, unit: string) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     VALUES ($1, $2, $3, $4, $5, $6, $6, 'simulated')`,
-    [DEMO_TENANT, imei, signal, value, unit, STOPPED]);
-  const series = async (imei: string, signal: string): Promise<{ at: number; value: number; unit: string }[]> => (await owner.query(
-    `SELECT source_timestamp AS at, value, unit FROM telemetry_reading
-      WHERE tenant_id = $1 AND imei = $2 AND signal = $3 ORDER BY source_timestamp`,
-    [DEMO_TENANT, imei, signal],
-  )).map((r: { at: Date; value: string; unit: string }) => ({ at: new Date(r.at).getTime(), value: Number(r.value), unit: r.unit }));
+  const reading = (imei: string, signal: string, value: number, unit: string) =>
+    seedReadings(owner, [{ tenantId: DEMO_TENANT, imei, signal, value, unit, at: STOPPED, source: 'simulated' }]);
+  const series = async (imei: string, signal: string): Promise<{ at: number; value: number; unit: string | null }[]> =>
+    memoryGridDb().all(DEMO_TENANT).filter((r) => r.imei === imei && r.signal === signal)
+      .map((r) => ({ at: r.at.getTime(), value: r.value, unit: r.unit }));
 
   beforeAll(async () => {
     owner = await createTestDataSource();

@@ -11,6 +11,7 @@ import { computeDutyCycle } from '../src/utilization/services/duty-cycle';
 import { UtilizationService } from '../src/utilization/services/utilization.service';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 /**
  * Service forecasting, end to end (task P4-07).
@@ -102,12 +103,9 @@ describeDb('service forecast', () => {
          ON CONFLICT DO NOTHING`,
         [CLIENT_SOURCE_SYSTEM, imei, externalId, NOW]);
       await bindProjectedDevice(m, { tenantId: 'acme', sourceSystem: CLIENT_SOURCE_SYSTEM, externalId, imei });
-      await m.query(
-        `INSERT INTO "telemetry_reading"
-           ("tenant_id","imei","signal","value","unit","source_timestamp","received_at","source")
-         VALUES ('acme',$1,$2,$3,$4,$5,$5,'live')
-         ON CONFLICT DO NOTHING`,
-        [imei, SIGNALS.engineRuntime, value, unit, new Date(NOW.getTime() - 3600_000)]);
+      await seedReadingsIn(m, [{
+        tenantId: 'acme', imei, signal: SIGNALS.engineRuntime, value, unit, at: new Date(NOW.getTime() - 3600_000),
+      }]);
     });
   };
 
@@ -126,7 +124,8 @@ describeDb('service forecast', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['equipment_service_record', 'utilization_shift', 'telemetry_reading',
+    await clearReadings(owner);
+    for (const t of ['equipment_service_record', 'utilization_shift',
       'sensor_map_projection', 'device_projection', 'equipment_placement_event',
       'equipment_profile', 'plant', 'equipment_class_profile']) {
       await owner.query(`DELETE FROM "${t}"`);

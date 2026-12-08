@@ -11,6 +11,14 @@ import {
 import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { BaselineService } from '../src/prediction/services/baseline.service';
+import { runTenantSpanning } from '../src/scope/tenant-session';
+import { NewReading } from '../src/telemetry/store/telemetry-store';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
+
+/** Readings go to GridDB through the store (D65); a rerun keeps what it already wrote, as ON CONFLICT DO NOTHING did. */
+async function writeReadings(ds: DataSource, rows: NewReading[]): Promise<void> {
+  await runTenantSpanning(ds, 'seed-fleet-baselines readings', (m) => telemetry.insertReadings(m, rows));
+}
 
 const NEW_MACHINES = [
   { id: 'EX-05', source: 'seed-demo', imei: '358000000000500' },
@@ -29,9 +37,6 @@ async function run() {
   await ds.initialize();
   console.log('✅ Connected to database.');
 
-  await ds.query(`SELECT ensure_telemetry_partition('2026-09-01'::date)`);
-  await ds.query(`SELECT ensure_telemetry_partition('2026-10-01'::date)`);
-  console.log('✅ Telemetry partitions for Sep & Oct 2026 ensured.');
 
   const now = Date.now();
   const DAY_MS = 86_400_000;
@@ -66,12 +71,10 @@ async function run() {
       for (let i = 0; i < times.length; i += 1500) {
         const sliceDates = dates.slice(i, i + 1500);
         const sliceValues = values.slice(i, i + 1500);
-        await ds.query(`
-          INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-          SELECT $1, $2, $3, v, $4, ts, ts, 'simulated'
-            FROM unnest($5::timestamptz[], $6::double precision[]) AS r(ts, v)
-          ON CONFLICT DO NOTHING
-        `, [DEMO_TENANT, m.imei, s.signal, s.unit, sliceDates, sliceValues]);
+        await writeReadings(ds, sliceDates.map((at, j) => ({
+          tenantId: DEMO_TENANT, imei: m.imei, signal: s.signal, value: sliceValues[j], unit: s.unit,
+          at, receivedAt: at, source: 'simulated',
+        })));
       }
     }
 
@@ -86,12 +89,10 @@ async function run() {
     for (let i = 0; i < times.length; i += 1500) {
       const sliceDates = dates.slice(i, i + 1500);
       const sliceValues = fuelValues.slice(i, i + 1500);
-      await ds.query(`
-        INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-        SELECT $1, $2, 'fuel_consumption', v, 'L/h', ts, ts, 'simulated'
-          FROM unnest($3::timestamptz[], $4::double precision[]) AS r(ts, v)
-        ON CONFLICT DO NOTHING
-      `, [DEMO_TENANT, m.imei, sliceDates, sliceValues]);
+      await writeReadings(ds, sliceDates.map((at, j) => ({
+        tenantId: DEMO_TENANT, imei: m.imei, signal: 'fuel_consumption', value: sliceValues[j], unit: 'L/h',
+        at, receivedAt: at, source: 'simulated',
+      })));
     }
 
     console.log(`✅ 40-day telemetry inserted for ${m.id}`);

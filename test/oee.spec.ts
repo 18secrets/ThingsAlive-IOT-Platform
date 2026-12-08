@@ -7,10 +7,10 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { withTenantSession } from '../src/scope/tenant-session';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { detectBreakdowns, oeeOf, performanceOf, qualityOf, Sample } from '../src/utilization/services/oee';
 import { OeeService, windowBounds } from '../src/utilization/services/oee.service';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, FixtureReading, seedReadings } from './support/memory-griddb';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -150,8 +150,9 @@ describeDb('OEE end to end', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(
-      `TRUNCATE TABLE "breakdown_event", "telemetry_reading", "signal_binding_version", "equipment_shift",
+      `TRUNCATE TABLE "breakdown_event", "signal_binding_version", "equipment_shift",
         "device_projection", "tenant_parameter", "equipment_profile", "plant", "equipment_class_profile" CASCADE`,
     );
     plantId = (await owner.getRepository(Plant).save(owner.getRepository(Plant).create({
@@ -203,7 +204,7 @@ describeDb('OEE end to end', () => {
   /** A worked shift: engine on, every five minutes; load 60 except while idle (5);
    * fuel level `fuel`; burning `rate` L/h while working. */
   const work = async (id: string, from: number, to: number, o: { idle?: [number, number][]; fuel?: number; rate?: number; tenant?: string } = {}) => {
-    const rows = [];
+    const rows: FixtureReading[] = [];
     for (let t = from; t < to; t += 5 * MIN) {
       const idle = (o.idle ?? []).some(([a, b]) => t >= a && t < b);
       for (const [signal, value] of [
@@ -211,12 +212,12 @@ describeDb('OEE end to end', () => {
         ['fuel_level', o.fuel ?? 50], ['fuel_consumption', o.rate ?? 6],
       ] as [string, number][]) {
         rows.push({
-          tenantId: o.tenant ?? 'acme', imei: imei(id), signal, value, unit: null, sourceTimestamp: new Date(t),
-          receivedAt: new Date(t), source: 'live' as const,
+          tenantId: o.tenant ?? 'acme', imei: imei(id), signal, value, unit: null, at: new Date(t),
+          receivedAt: new Date(t), source: 'live',
         });
       }
     }
-    for (let i = 0; i < rows.length; i += 500) await owner.getRepository(TelemetryReading).save(rows.slice(i, i + 500));
+    await seedReadings(owner, rows);
   };
   const setParameter = (name: string, value: number, s: 'client' | 'equipment', ref: string | null, unit: string) =>
     owner.query(

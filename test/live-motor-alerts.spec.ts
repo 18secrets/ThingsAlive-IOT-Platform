@@ -7,6 +7,7 @@ import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { ParameterService } from '../src/parameters/services/parameter.service';
 import { batches, simulate } from '../scripts/motor-logger-sim';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings } from './support/memory-griddb';
 
 /**
  * Threshold rules judged as a motor logger's readings land (Crompton POC T3: a dry run
@@ -46,7 +47,6 @@ describeDb('motor loggers: alerts as readings land', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await owner.query(`SELECT ensure_telemetry_partition('2026-11-01'::date)`);
     ds = await createAppDataSource();
     alerts = new AlertService(ds);
     motors = new MotorIngestService(ds, alerts);
@@ -56,7 +56,8 @@ describeDb('motor loggers: alerts as readings land', () => {
 
   beforeEach(async () => {
     for (const t of ['alert_event', 'alert_rule', 'equipment_profile', 'client_equipment_class']) await owner.query(`DELETE FROM "${t}"`);
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory", "tenant_parameter" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory", "tenant_parameter" CASCADE`);
     await owner.query(`DELETE FROM tenant WHERE tenant_id = 'acme'`);
     await owner.query(`INSERT INTO tenant (tenant_id, name, status) VALUES ('acme', 'Acme', 'active')`);
     await owner.getRepository(ClientEquipmentClass).save({

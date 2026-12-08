@@ -19,7 +19,6 @@ import { ShiftRunService } from '../src/shift/services/shift-run.service';
 import { ShiftScheduler } from '../src/shift/services/shift-scheduler.service';
 import { tryTakePassLock } from '../src/shift/services/pass-lock';
 import { TelemetryService } from '../src/telemetry/telemetry.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { PredictionWorkRaiser } from '../src/work/services/prediction-work-raiser.service';
 import { WorkOrder } from '../src/work/entities/work-order.entity';
 import { AlertService } from '../src/alert/services/alert.service';
@@ -28,6 +27,7 @@ import { DeviceHealthService } from '../src/device-health/services/device-health
 import { ChainService } from '../src/intelligence/services/chain.service';
 import { createAppDataSource, createTestDataSource, describeDb, TEST_DB } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const IST = 'Asia/Kolkata';
 const IMEI = '860123456789012';
@@ -73,10 +73,6 @@ describeDb('the shift runner', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    // The fixtures are pinned to August–September 2026, but the migration only builds
-    // partitions from two months before the day it runs, so a fresh database stops
-    // covering them as the calendar moves on. Build the fixture months explicitly.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-08-01'::date), ensure_telemetry_partition('2026-09-01'::date)`);
 
     // Their table, as their entity declares it. Standing it up here is what lets the
     // query be the real query rather than a promise about one.
@@ -138,8 +134,9 @@ describeDb('the shift runner', () => {
   };
 
   beforeEach(async () => {
+    await clearReadings(owner);
     for (const t of ['causal_chain', 'device_link_health', 'utilization_shift', 'shift_run', 'alert_event', 'alert_rule', 'work_order_event', 'work_order', 'work_order_counter',
-      'prediction', 'prediction_baseline', 'telemetry_reading', 'equipment_shift',
+      'prediction', 'prediction_baseline', 'equipment_shift',
       'equipment_scenario', 'client_scenario', 'sensor_map_projection',
       'device_projection', 'equipment_placement_event', 'equipment_profile', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);
@@ -218,12 +215,12 @@ describeDb('the shift runner', () => {
     // start — a machine whose first scored shift has nothing to compare against — is
     // a real gap and is tracked separately; it is not what this is about.
     await runTenantSpanning(owner, 'test fixture', (m) =>
-      m.getRepository(TelemetryReading).save(
+      seedReadingsIn(m,
         Array.from({ length: 40 }, (_, i) => ({
           tenantId: 'acme', imei: IMEI, signal: 'coolant_temp',
           value: i % 2 === 0 ? 78 : 82, unit: 'degC',
-          sourceTimestamp: new Date(NOW.getTime() - (i + 1) * 12 * 3_600_000),
-          receivedAt: NOW, source: 'live' as const,
+          at: new Date(NOW.getTime() - (i + 1) * 12 * 3_600_000),
+          receivedAt: NOW, source: 'live',
         }))));
     await baselines.refresh(boss, { sourceSystem: CLIENT_SOURCE_SYSTEM, externalId: ASSET }, 30, NOW);
 

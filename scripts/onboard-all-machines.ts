@@ -1,4 +1,9 @@
+import 'reflect-metadata';
 import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { dataSourceOptions } from '../src/database/data-source';
+import { runTenantSpanning } from '../src/scope/tenant-session';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
 
 // Read from the environment only. A literal fallback here is a live credential in a
 // public repository, which is exactly how this line leaked once (2026-10-22).
@@ -42,6 +47,10 @@ const SCENARIOS = ['fuel-burn', 'hydraulic-heat', 'coolant-drift', 'engine-stres
 async function run() {
   const client = new Client({ connectionString: DATABASE_URL });
   await client.connect();
+  // Readings go to GridDB through the store (D65), which needs a TypeORM handle for the
+  // catalog and its locks, and the GRIDDB_* variables of the environment it writes to.
+  const ds = new DataSource(dataSourceOptions(process.env, { appRole: null }));
+  await ds.initialize();
   console.log('Connected to database. Starting complete fleet onboarding...');
 
   // Get Plant IDs
@@ -170,18 +179,18 @@ async function run() {
       }
     }
 
-    await client.query(`
-      INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-      SELECT $1, u.imei, u.signal, u.val, u.unit, u.ts, u.ts, 'simulated'
-        FROM unnest($2::text[], $3::text[], $4::double precision[], $5::text[], $6::timestamptz[]) AS u(imei, signal, val, unit, ts)
-      ON CONFLICT DO NOTHING
-    `, [TENANT_ID, batchImeis, batchSignals, batchValues, batchUnits, batchTimestamps]);
+    // First copy stands, as ON CONFLICT DO NOTHING did: a rerun adds nothing it already wrote.
+    await runTenantSpanning(ds, 'onboard-all-machines readings', (m2) => telemetry.insertReadings(m2, batchImeis.map((imei, i) => ({
+      tenantId: TENANT_ID, imei, signal: batchSignals[i], value: batchValues[i], unit: batchUnits[i],
+      at: batchTimestamps[i], receivedAt: batchTimestamps[i], source: 'simulated',
+    }))));
 
     console.log(`✅ Onboarded machine: ${m.id} (${m.name}) with IMEI ${m.imei}`);
   }
 
   console.log('🎉 All 14 machines onboarded successfully across all 7 steps!');
   await client.end();
+  await ds.destroy();
 }
 
 run().catch(console.error);

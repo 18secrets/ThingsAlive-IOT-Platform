@@ -3,6 +3,7 @@ import { LegacyTelemetryReader } from '../src/legacy/legacy-telemetry.reader';
 import { readMachineLive } from '../src/page/live-machine';
 import { withTenantId } from '../src/scope/tenant-session';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const SS = 'iot-platform-1';
 const IMEI = '861000000000009';
@@ -38,7 +39,8 @@ describeDb('a machine as it is now (Live)', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "telemetry_reading", "device_projection", "sensor_map_projection",
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "device_projection", "sensor_map_projection",
       "device_sensor_measurement_logs" RESTART IDENTITY CASCADE`);
     await owner.query(
       `INSERT INTO "device_projection" (source_system, external_id, tenant_id, checksum, imei, equipment_external_id)
@@ -46,10 +48,9 @@ describeDb('a machine as it is now (Live)', () => {
     );
   });
 
-  const reading = (signal: string, value: number, at: Date, unit: string | null = null) => owner.query(
-    `INSERT INTO "telemetry_reading" (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     VALUES ('acme', $1, $2, $3, $4, $5, $5, 'test')`, [IMEI, signal, value, unit, at],
-  );
+  const reading = (signal: string, value: number, at: Date, unit: string | null = null) => seedReadings(owner, [
+    { tenantId: 'acme', imei: IMEI, signal, value, unit, at, source: 'test' },
+  ]);
   const live = (tenantId = 'acme', reader?: LegacyTelemetryReader) =>
     withTenantId(ds, tenantId, (m) => readMachineLive(m, reader, tenantId, { sourceSystem: SS, externalId: 'EX-09' }, NOW));
 
@@ -79,7 +80,7 @@ describeDb('a machine as it is now (Live)', () => {
   it('connection is the newest reading\'s age: delayed after 5 minutes, offline after 30', async () => {
     await reading('coolant_temp', 84, ago(12));
     expect((await live()).connection).toBe('delayed');
-    await owner.query(`TRUNCATE "telemetry_reading"`);
+    await clearReadings(owner);
     await reading('coolant_temp', 84, ago(45));
     expect((await live()).connection).toBe('offline');
   });

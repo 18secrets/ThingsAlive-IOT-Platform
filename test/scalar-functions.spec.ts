@@ -9,8 +9,8 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const SIGNALS = [
@@ -153,7 +153,8 @@ describeDb('QSCAL1: evaluating scalar functions', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'device_projection',
       'equipment_profile', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -195,11 +196,11 @@ describeDb('QSCAL1: evaluating scalar functions', () => {
     });
   };
 
-  const seedCurrent = (values: number[]) => owner.getRepository(TelemetryReading).save(
+  const seedCurrent = (values: number[]) => seedReadings(owner,
     values.map((value, i) => ({
       tenantId: 'acme', imei: IMEI, signal: 'motor_current', value, unit: 'A',
-      sourceTimestamp: new Date(NOW.getTime() - (values.length - i) * 0.1 * HOUR), receivedAt: NOW,
-      source: 'live' as const,
+      at: new Date(NOW.getTime() - (values.length - i) * 0.1 * HOUR), receivedAt: NOW,
+      source: 'live',
     })),
   );
 

@@ -12,6 +12,7 @@ import { createApp } from '../src/main';
 import { runTenantSpanning, withEvalSession, withTenantId } from '../src/scope/tenant-session';
 import { WorkOrder } from '../src/work/entities/work-order.entity';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'Evaluation1761300000000';
 const HOUR = 3_600_000;
@@ -61,8 +62,9 @@ describeDb('evaluation: the run namespace and the TTM backtest', () => {
   // Evaluation rows are append-only by trigger, so each test starts from an emptied
   // namespace the only way the database allows: TRUNCATE, which no trigger here covers.
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "eval_result", "eval_run", "forecast_run", "forecast_input_bucket", "telemetry_reading", "alert_event", "work_order",
+      TRUNCATE TABLE "eval_result", "eval_run", "forecast_run", "forecast_input_bucket", "alert_event", "work_order",
         "alert_rule", "equipment_profile", "client_equipment_class", "equipment_class_profile" CASCADE`);
     await owner.query(`INSERT INTO equipment_class_profile (slug, version, status, name, expected_signals)
       VALUES ('genset', 1, 'published', 'Genset', '[]'::jsonb)`);
@@ -280,8 +282,7 @@ describeDb('evaluation: the run namespace and the TTM backtest', () => {
 
   it('12. a run over simulated telemetry is labelled seeded, even when asked to be real', async () => {
     await plantHandWorked();
-    await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-      VALUES ('acme', 'G1', 'coolant_temp_c', 1, 'u', $1, $1, 'simulated')`, [new Date(O)]);
+    await seedReadings(owner, [{ tenantId: 'acme', imei: 'G1', signal: 'coolant_temp_c', value: 1, unit: 'u', at: new Date(O), source: 'simulated' }]);
     const s = await evals.runBacktest({ dataset: 'real', from: FROM, to: TO });
     const r = await run(s.runId);
     expect(r.dataset).toBe('seeded');

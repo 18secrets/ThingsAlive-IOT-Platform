@@ -9,6 +9,7 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { createApp } from '../src/main';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'ForecastWarmStart1762600000000';
 const HOUR = 3_600_000;
@@ -59,12 +60,6 @@ describeDb('forecast warm start: the band from history', () => {
     reader = app.get(ForecastReader);
     kpi = app.get(KpiEvaluatorService);
     modelId = (await owner.getRepository(ForecastModel).findOneByOrFail({ status: 'active' })).id;
-    // The replay window and its context reach months behind NOW, further back than the
-    // partitions migrations create for a fresh database: made here, as an import into an
-    // older month would make them.
-    for (let t = HISTORY_FROM.getTime(); t <= NOW.getTime() + 31 * DAY; t += 28 * DAY) {
-      await owner.query(`SELECT ensure_telemetry_partition(date_trunc('month', $1::timestamptz)::date)`, [new Date(t)]);
-    }
   }, 60_000);
 
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
@@ -85,25 +80,22 @@ describeDb('forecast warm start: the band from history', () => {
     }
     await owner.query(`INSERT INTO equipment_shift (tenant_id, source_system, external_id, name, start_minute, end_minute, days, time_zone, status)
       VALUES ('acme', $1, $2, 'Day', 480, 1080, '{0,1,2,3,4,5,6}', 'UTC', 'active')`, [SS, ext]);
-    const times: string[] = [];
-    const coolant: number[] = [];
-    const running: number[] = [];
+    const rows = [];
     for (let t = historyFrom.getTime(); t <= NOW.getTime(); t += 30 * 60_000) {
       const on = inShift(t);
-      times.push(new Date(t).toISOString());
-      coolant.push(on ? 84 + 3 * Math.sin((t / HOUR) * 2 * Math.PI / 10) : 34);
-      running.push(on ? 1 : 0);
+      const at = new Date(t);
+      const common = { tenantId: 'acme', unit: 'u', at, receivedAt: at, source: 'replayed' };
+      rows.push({ ...common, imei: `${ext}-coolant_temp_c`, signal: 'coolant_temp_c',
+        value: on ? 84 + 3 * Math.sin((t / HOUR) * 2 * Math.PI / 10) : 34 });
+      rows.push({ ...common, imei: `${ext}-engine_running_status`, signal: 'engine_running_status', value: on ? 1 : 0 });
     }
-    for (const [signal, values] of [['coolant_temp_c', coolant], ['engine_running_status', running]] as const) {
-      await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-        SELECT 'acme', $1, $2, v, 'u', t, t, 'replayed' FROM unnest($3::timestamptz[], $4::double precision[]) AS r(t, v)`,
-      [`${ext}-${signal}`, signal, times, values]);
-    }
+    await seedReadings(owner, rows);
   };
 
   /** G-1: the replay window and its 512-hour context, and more. G-2: five days, too few to replay. */
   beforeEach(async () => {
-    await owner.query(`TRUNCATE TABLE "forecast_run", "telemetry_reading", "signal_binding_version", "equipment_shift",
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE TABLE "forecast_run", "signal_binding_version", "equipment_shift",
       "equipment_profile", "equipment_class_sensor_requirement", "equipment_class_profile" CASCADE`);
     await owner.query(`INSERT INTO equipment_class_profile (slug, version, status, name, expected_signals)
       VALUES ('genset', 1, 'published', 'Genset', ('[{"signal":"coolant_temp_c","unit":"degC","required":true},'
@@ -189,6 +181,7 @@ describeDb('forecast warm start: the band from history', () => {
 
   it(`6. ${MIGRATION} down removes the replay's residuals, runs and skip records with the columns; up runs again`, async () => {
     await warm().run(NOW);
+    const readings = memoryGridDb().all();
     await undoMigrationNamed(owner, MIGRATION);
     expect(await owner.query(`SELECT count(*)::int AS n FROM forecast_residual`)).toEqual([{ n: 0 }]);
     expect(await owner.query(`SELECT count(*)::int AS n FROM forecast_run_skip`)).toEqual([{ n: 0 }]);
@@ -199,6 +192,10 @@ describeDb('forecast warm start: the band from history', () => {
       VALUES ('acme', gen_random_uuid(), $1, 'G-1', 'coolant_temp_c', 'warm_start_no_history')`, [SS]))
       .rejects.toThrow(/ck_forecast_run_skip_reason/);
     await owner.runMigrations({ transaction: 'all' });
+    // Undoing this far also undid the series catalog, so it came back empty and the
+    // readings GridDB still holds point at nothing. Written again, they are catalogued again.
+    memoryGridDb().clear();
+    await seedReadings(owner, readings);
     expect(await warm().run(NOW)).toMatchObject({ outcome: 'completed', warmed: 1 });
   });
 });

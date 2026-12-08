@@ -349,9 +349,6 @@ export async function topUpDemoPositions(
       const times: number[] = [];
       for (let t = from; t <= nowMs; t += opts.stepMs) times.push(t);
       if (!times.length) return 0;
-      for (const month of new Set(times.map((t) => new Date(t).toISOString().slice(0, 7)))) {
-        await m.query(`SELECT ensure_telemetry_partition($1::date)`, [`${month}-01`]);
-      }
       const at = times.flatMap((t) => [new Date(t).toISOString(), new Date(t).toISOString()]);
       const signal = times.flatMap(() => ['latitude', 'longitude']);
       const value = times.flatMap((t) => {

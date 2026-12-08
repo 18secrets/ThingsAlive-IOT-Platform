@@ -6,6 +6,7 @@ import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { FaultSample, deviceFaults } from '../src/motor-ingest/p-code-rules';
 import { batches, expectedFaults, simulate } from '../scripts/motor-logger-sim';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings } from './support/memory-griddb';
 
 const MIGRATION = 'MotorPCodes1765200000000';
 
@@ -80,7 +81,6 @@ describeDb('P-codes on the machine page, against the database', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await owner.query(`SELECT ensure_telemetry_partition('2026-11-01'::date)`);
     ds = await createAppDataSource();
     motors = new MotorIngestService(ds);
     faults = new DtcEpisodeService(ds);
@@ -89,7 +89,8 @@ describeDb('P-codes on the machine page, against the database', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory",
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory",
       "tenant_parameter", "device_dtc_episode" CASCADE`);
     await owner.query(`DELETE FROM "equipment_profile"`);
     const [{ id }] = await owner.query(

@@ -4,13 +4,14 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { RequestScope } from '../src/auth/types/request-scope';
 import { EquipmentProfile } from '../src/equipment/equipment-profile.entity';
-import { TelemetryWindowReader } from '../src/kpi/services/telemetry-window-reader';
 import { createApp } from '../src/main';
 import { parseCsv, parseInstant, readRows, ReadingsCsvRefusal } from '../src/readings-import/readings-csv';
 import { ReadingsImportService } from '../src/readings-import/readings-import.service';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { bindingSegments } from '../src/signal-binding/services/signal-binding.service';
-import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
+import { createTestDataSource, describeDb } from './db';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const NOW = new Date('2026-10-19T10:20:00.000Z');
 const SS = 'ta-2.0';
@@ -80,7 +81,8 @@ describeDb('readings import: one machine\'s history from a CSV', () => {
    * globex G-2: coolant bound, so a wrong tenant would have somewhere to land.
    */
   beforeEach(async () => {
-    await owner.query(`TRUNCATE TABLE "telemetry_reading", "signal_binding_version", "equipment_profile" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE TABLE "signal_binding_version", "equipment_profile" CASCADE`);
     for (const [tenant, ext] of [['acme', 'G-1'], ['globex', 'G-2']] as const) {
       await runTenantSpanning(owner, 'fixture', (m) => m.getRepository(EquipmentProfile).save({
         tenantId: tenant, sourceSystem: SS, externalId: ext, equipmentClassSlug: null, classVersion: null, plantId: null,
@@ -98,8 +100,9 @@ describeDb('readings import: one machine\'s history from a CSV', () => {
     await bind('globex', 'G-2', 'engine_coolant_temperature', 'G2', 'degC', '2025-01-01T00:00:00Z', null);
   }, 60_000);
 
-  const stored = () => owner.query(
-    `SELECT tenant_id, imei, signal, value, unit, source, source_timestamp FROM telemetry_reading ORDER BY source_timestamp, imei`);
+  const stored = async () => memoryGridDb().all()
+    .sort((a, b) => a.at.getTime() - b.at.getTime() || a.imei.localeCompare(b.imei))
+    .map((x) => ({ tenant_id: x.tenantId, imei: x.imei, signal: x.signal, value: x.value, unit: x.unit, source: x.source, source_timestamp: x.at }));
 
   const GOOD = csv(
     '2026-05-31T23:00:00Z,engine_coolant_temperature,81.5,degC',
@@ -149,7 +152,7 @@ describeDb('readings import: one machine\'s history from a CSV', () => {
     expect(await stored()).toEqual([]);
   });
 
-  it('3. apply stores each row under the binding in force at its time, as replayed, in the binding\'s unit, in a month it had to build', async () => {
+  it('3. apply stores each row under the binding in force at its time, as replayed, in the binding\'s unit', async () => {
     const report = await svc.apply(acme, G1, GOOD, NOW);
     expect(report).toMatchObject({ inserted: 4, duplicates: 0 });
     const rows = await stored();
@@ -160,8 +163,6 @@ describeDb('readings import: one machine\'s history from a CSV', () => {
       ['NEW', 82, 'degC', 'replayed', 'acme'],
       ['OIL', 410, 'kPa', 'replayed', 'acme'],
     ]);
-    // February 2025 is outside the migration's partition buffer: apply built it.
-    expect((await owner.query(`SELECT to_regclass('telemetry_reading_2025_02') AS t`))[0].t).toBe('telemetry_reading_2025_02');
   });
 
   it('4. a reload stores nothing new, and the plan says so first', async () => {
@@ -180,18 +181,18 @@ describeDb('readings import: one machine\'s history from a CSV', () => {
   });
 
   it('6. an upload never replaces a live reading at the same time: the live one stays, the row counts as a duplicate', async () => {
-    await owner.query(`INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-      VALUES ('acme', 'OIL', 'engine_oil_pressure', 999, 'kPa', '2026-09-01T04:30:00Z', now(), 'live')`);
+    const at = new Date('2026-09-01T04:30:00Z');
+    await seedReadings(owner, [{ tenantId: 'acme', imei: 'OIL', signal: 'engine_oil_pressure', value: 999, unit: 'kPa', at, receivedAt: new Date(), source: 'live' }]);
     expect(await svc.apply(acme, G1, GOOD, NOW)).toMatchObject({ inserted: 3, duplicates: 1 });
-    const [live] = await owner.query(`SELECT value, source FROM telemetry_reading WHERE source_timestamp = '2026-09-01T04:30:00Z'`);
-    expect(live).toEqual({ value: 999, source: 'live' });
+    const live = memoryGridDb().held('acme', 'OIL', 'engine_oil_pressure', at);
+    expect({ value: live?.value, source: live?.source }).toEqual({ value: 999, source: 'live' });
   });
 
   it('7. the platform reads an uploaded hour as it reads a live one: the newest coolant reading is the uploaded one', async () => {
     await svc.apply(acme, G1, GOOD, NOW);
     const latest = await withTenantId(owner, 'acme', async (m) => {
       const segments = await bindingSegments(m, 'acme', G1, ['engine_coolant_temperature'], { by: 'signalKey' });
-      return new TelemetryWindowReader().latestPerSignalInSegments(m, 'acme', segments, NOW);
+      return telemetry.latestPerSignalInSegments(m, 'acme', segments, NOW);
     });
     expect(latest.get('engine_coolant_temperature')!.toISOString()).toBe('2026-06-01T00:30:00.000Z');
   });
@@ -247,16 +248,5 @@ describeDb('readings import: one machine\'s history from a CSV', () => {
       expect(r.headers['content-type']).toContain('text/csv');
       expect(r.text).toBe('timestamp,sensor,value,unit\n,engine_coolant_temperature,,degC\n,engine_oil_pressure,,kPa\n');
     });
-  });
-
-  // Last: it takes the schema down a step and puts it back.
-  it('13. PartitionAsOwner1762200000000 down: ta_app can no longer build a month, and the import says so; up restores it', async () => {
-    const app_ = app.get(DataSource);
-    await undoMigrationNamed(owner, 'PartitionAsOwner1762200000000');
-    await expect(app_.query(`SELECT ensure_telemetry_partition('2025-03-01'::date)`)).rejects.toThrow('permission denied');
-    await expect(svc.apply(acme, G1, csv('2025-03-02T00:00:00Z,engine_oil_pressure,401,kPa'), NOW)).rejects.toThrow('permission denied');
-    expect(await stored()).toEqual([]);
-    await owner.runMigrations({ transaction: 'all' });
-    expect(await svc.apply(acme, G1, csv('2025-03-02T00:00:00Z,engine_oil_pressure,401,kPa'), NOW)).toMatchObject({ inserted: 1 });
   });
 });

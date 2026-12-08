@@ -105,7 +105,6 @@ describeDb('row-level security coverage', () => {
     uq_equipment_projection_external: 'mirrors one upstream system, whose ids are its own',
     uq_device_projection_external: 'mirrors one upstream system, whose ids are its own',
     uq_sensor_map_projection_external: 'mirrors one upstream system, whose ids are its own',
-    uq_telemetry_reading_dedupe: 'keyed by IMEI, which comes from the globally unique pool',
     uq_vani_account_link_account: 'a Vani account is one customer; a second tenant claiming it would hear the first one\'s alerts',
   };
 
@@ -117,7 +116,7 @@ describeDb('row-level security coverage', () => {
     // a code, a name — refused because a stranger used it first, on some other
     // account entirely. That is what happened to equipment, once.
     //
-    // Partitioned tables (`telemetry_reading`, `prediction`) are a fourth case, not
+    // Partitioned tables (`prediction`) are a fourth case, not
     // a bug: Postgres requires the partition key in every unique index on a
     // partitioned table, so their primary key is (id, <partition column>) whether
     // or not tenancy has anything to do with it. That extra column is never a
@@ -128,11 +127,9 @@ describeDb('row-level security coverage', () => {
     //
     // Two levels of "not really a new index" fall out of partitioning and need the
     // same treatment: a partition's own local primary key (e.g.
-    // telemetry_reading_2026_07_pkey) is Postgres's automatic physical copy of the
-    // parent's; and a partition's local copy of a named unique index (e.g.
-    // telemetry_reading_2026_07_imei_signal_source_timestamp_idx, the per-partition
-    // mirror of uq_telemetry_reading_dedupe) is the same thing again for a
-    // non-primary-key index. Both are resolved to their root — the parent table,
+    // prediction_2026_07_pkey) is Postgres's automatic physical copy of the
+    // parent's; and a partition's local copy of a named unique index is the same
+    // thing again for a non-primary-key index. Both are resolved to their root — the parent table,
     // the parent index — via pg_inherits, which Postgres itself uses to track
     // exactly this relationship.
     const rows: { table: string; index: string; cols: string; rootTable: string; rootIndex: string }[] =

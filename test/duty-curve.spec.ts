@@ -13,8 +13,8 @@ import { KpiEvaluatorService } from '../src/kpi/services/kpi-evaluator.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const MIGRATION = 'DutyCurves1763800000000';
 const HOUR = 3_600_000;
@@ -126,7 +126,8 @@ describeDb('D58: duty curves end to end', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection', 'equipment_model', 'equipment_profile',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'device_projection', 'equipment_model', 'equipment_profile',
       'client_equipment_template', 'equipment_template', 'client_formula', 'client_equipment_class']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -232,9 +233,9 @@ describeDb('D58: duty curves end to end', () => {
         targetDirection: 'none', comparisonBasis: 'none', aggregationWindow: '24h', chartType: 'none',
         templateVersion: 1, copiedAt: NOW, status: 'active', updatedBy: 'u-master',
       });
-      await owner.getRepository(TelemetryReading).save(powerKw.map((value, i) => ({
+      await seedReadings(owner, powerKw.map((value, i) => ({
         tenantId: 'acme', imei: IMEI, signal: 'input_power', value, unit: 'kW',
-        sourceTimestamp: new Date(NOW.getTime() - (powerKw.length - i) * 0.1 * HOUR), receivedAt: NOW, source: 'live' as const,
+        at: new Date(NOW.getTime() - (powerKw.length - i) * 0.1 * HOUR), receivedAt: NOW, source: 'live',
       })));
     };
 

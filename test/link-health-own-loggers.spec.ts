@@ -14,6 +14,7 @@ import { TelemetryService } from '../src/telemetry/telemetry.service';
 import { UtilizationService } from '../src/utilization/services/utilization.service';
 import { PredictionWorkRaiser } from '../src/work/services/prediction-work-raiser.service';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, FixtureReading, seedReadings } from './support/memory-griddb';
 
 const IST = 'Asia/Kolkata';
 const NOW = new Date('2026-09-14T09:00:00.000Z');
@@ -62,8 +63,9 @@ describeDb('link health for loggers commissioned in 2.0', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     for (const t of ['causal_chain', 'device_link_health', 'utilization_shift', 'shift_run', 'prediction',
-      'telemetry_reading', 'equipment_shift', 'signal_binding_version', 'equipment_placement_event',
+      'equipment_shift', 'signal_binding_version', 'equipment_placement_event',
       'equipment_profile', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
@@ -81,11 +83,13 @@ describeDb('link health for loggers commissioned in 2.0', () => {
     [CLIENT_SOURCE_SYSTEM, signal, imei, validFrom, validTo]);
 
   /** Every ten minutes across the whole 14th's window: a logger with nothing wrong. */
-  const reported = (imei: string, signal: string) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     SELECT 'acme', $1, $2, 80, 'degC', ts, ts, 'live'
-       FROM generate_series('2026-09-14T00:30:00Z'::timestamptz, '2026-09-14T08:30:00Z'::timestamptz, interval '10 minutes') ts`,
-    [imei, signal]);
+  const reported = (imei: string, signal: string) => {
+    const rows: FixtureReading[] = [];
+    for (let t = Date.parse('2026-09-14T00:30:00Z'); t <= Date.parse('2026-09-14T08:30:00Z'); t += 10 * 60_000) {
+      rows.push({ tenantId: 'acme', imei, signal, value: 80, unit: 'degC', at: new Date(t) });
+    }
+    return seedReadings(owner, rows);
+  };
 
   const verdicts = async () => owner.query(
     `SELECT imei, external_id, state, missing_signals FROM device_link_health ORDER BY imei`);

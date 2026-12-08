@@ -12,6 +12,7 @@ import {
 } from '../src/projection/contracts/contracts';
 import { TEST_DB, createTestDataSource, describeDb } from './db';
 import { withTenantId } from '../src/scope/tenant-session';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 const SOURCE = 'iot-platform-1';
 const IMEI = '862211074240870';
@@ -84,8 +85,9 @@ describeDb('projection + telemetry (P1-41 … P1-50)', () => {
     await owner.query(`
       TRUNCATE TABLE
         "equipment_projection", "device_projection", "sensor_map_projection",
-        "projection_rejection", "telemetry_reading", "tenant_map"
+        "projection_rejection", "tenant_map"
       RESTART IDENTITY CASCADE`);
+    await clearReadings(owner);
     await owner.getRepository(TenantMap).save({
       sourceSystem: SOURCE, externalClientId: 'client-7', tenantId: 'tenant-7', displayName: 'Cemdindia',
     });
@@ -201,20 +203,22 @@ describeDb('projection + telemetry (P1-41 … P1-50)', () => {
       expect(replayA).toMatchObject({ accepted: 0, duplicates: 100 });
       expect(replayB).toMatchObject({ accepted: 0, duplicates: 100 });
 
-      const [{ count }] = await asTenant(`SELECT count(*)::int FROM telemetry_reading`);
-      expect(count).toBe(100);
+      expect(memoryGridDb().count('tenant-7')).toBe(100);
     });
 
     it('produces identical aggregates across one pass and three', async () => {
       await telemetry.ingest(batch(50));
-      const once = await asTenant(
-        `SELECT count(*)::int AS n, sum(value) AS total, avg(value) AS mean FROM telemetry_reading`,
-      );
+      // Stored under the account's own tenant, or two empty results would compare equal.
+      const aggregate = () => {
+        const values = memoryGridDb().all('tenant-7').map((r) => r.value);
+        const total = values.reduce((a, b) => a + b, 0);
+        return { n: values.length, total, mean: total / values.length };
+      };
+      const once = aggregate();
+      expect(once.n).toBe(50);
       await telemetry.ingest(batch(50));
       await telemetry.ingest(batch(50));
-      const thrice = await asTenant(
-        `SELECT count(*)::int AS n, sum(value) AS total, avg(value) AS mean FROM telemetry_reading`,
-      );
+      const thrice = aggregate();
       // Aggregates, not row counts: this is the shape a baseline actually reads.
       expect(thrice).toEqual(once);
     });
@@ -222,12 +226,10 @@ describeDb('projection + telemetry (P1-41 … P1-50)', () => {
     it('keeps both clocks', async () => {
       const receivedAt = new Date('2026-09-02T10:00:00.000Z');
       await telemetry.ingest(batch(1), receivedAt);
-      const [row] = await asTenant(
-        `SELECT source_timestamp, received_at FROM telemetry_reading LIMIT 1`,
-      );
+      const [row] = memoryGridDb().all('tenant-7');
       // Loggers drift and reconnect with backlogs, so these routinely differ.
-      expect(new Date(row.source_timestamp).toISOString()).toBe('2026-09-01T00:00:00.000Z');
-      expect(new Date(row.received_at).toISOString()).toBe(receivedAt.toISOString());
+      expect(row.at.toISOString()).toBe('2026-09-01T00:00:00.000Z');
+      expect(row.receivedAt.toISOString()).toBe(receivedAt.toISOString());
     });
 
     it('refuses a reading for an unmapped device', async () => {

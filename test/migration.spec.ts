@@ -18,7 +18,7 @@ describeDb('migrations', () => {
 
   const TABLES = [
     'tenant_map', 'equipment_projection', 'device_projection',
-    'sensor_map_projection', 'projection_rejection', 'telemetry_reading',
+    'sensor_map_projection', 'projection_rejection',
     'platform_access_log',
     'equipment_class_profile', 'scenario_definition',
     'signal_alias', 'client_catalog_entitlement', 'equipment_profile',
@@ -39,18 +39,6 @@ describeDb('migrations', () => {
     const names = await tableNames();
     for (const t of TABLES) expect(names).toContain(t);
   }, 30_000);
-
-  it('enforces the telemetry dedupe key at the database level', async () => {
-    const idx = await ds.query(
-      `SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_telemetry_reading_dedupe'`,
-    );
-    expect(idx).toHaveLength(1);
-    // The exact columns matter: this is what stops a replay double-counting.
-    expect(idx[0].indexdef).toMatch(/UNIQUE/);
-    expect(idx[0].indexdef).toMatch(/imei/);
-    expect(idx[0].indexdef).toMatch(/signal/);
-    expect(idx[0].indexdef).toMatch(/source_timestamp/);
-  });
 
   it('leaves nothing behind on the way down', async () => {
     // Every migration, not just the last one. Undoing one of two and finding the
@@ -89,7 +77,7 @@ describeDb('migrations', () => {
     // from a hand-maintained array in two places.
     const guarded = policies.map((p: any) => p.tablename).sort();
     for (const table of ['device_projection', 'equipment_projection',
-      'sensor_map_projection', 'telemetry_reading']) {
+      'sensor_map_projection']) {
       expect(guarded).toContain(table);
     }
     // FORCE, or the owner — which is who the service connects as — is exempt.

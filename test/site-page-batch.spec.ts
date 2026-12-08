@@ -6,6 +6,7 @@ import { createApp } from '../src/main';
 import { PageService } from '../src/page/page.service';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
 import { createTestDataSource, describeDb } from './db';
+import { seedReadings } from './support/memory-griddb';
 
 const NOW = new Date('2026-10-14T12:00:00.000Z');
 const SRC = 'iot-platform-1';
@@ -57,17 +58,13 @@ describeDb('site page: batched across machines', () => {
         );
         if (s.agoMinutes !== null) {
           const at = new Date(NOW.getTime() - (s.agoMinutes ?? 1) * 60_000);
-          await owner.query(
-            `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-               VALUES ('acme', $1, $2, 1, $3, $3, 'live')`, [imei, s.role, at],
-          );
+          await seedReadings(owner, [{ tenantId: 'acme', imei, signal: s.role, value: 1, at, receivedAt: at, source: 'live' }]);
         }
       }
     }
   };
 
   beforeAll(async () => {
-    await owner.query(`SELECT ensure_telemetry_partition('2026-10-01'::date)`);
     [{ id: plantId }] = await owner.query(`INSERT INTO plant (tenant_id, code, name) VALUES ('acme', 'yard', 'Yard') RETURNING id`);
     for (const [cls, roles] of [['gen', ['coolant', 'oil']], ['pump', ['flow']]] as [string, string[]][]) {
       await owner.query(

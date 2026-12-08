@@ -12,8 +12,8 @@ import { ParameterService } from '../src/parameters/services/parameter.service';
 import { DeviceProjection } from '../src/projection/entities/device-projection.entity';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createAppDataSource, createTestDataSource, ensureFixtureMonths, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 
@@ -54,7 +54,8 @@ describeDb('tenant parameters: wired into evaluation', () => {
 
   beforeEach(async () => {
     await owner.query(`TRUNCATE "tenant_parameter"`);
-    for (const t of ['telemetry_reading', 'signal_binding_version', 'device_projection', 'device_inventory',
+    await clearReadings(owner);
+    for (const t of ['signal_binding_version', 'device_projection', 'device_inventory',
       'equipment_profile', 'client_formula', 'client_equipment_class',
       'equipment_class_sensor_requirement', 'equipment_class_profile', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);
@@ -103,9 +104,9 @@ describeDb('tenant parameters: wired into evaluation', () => {
     });
   };
 
-  const readingsAt = (hoursAgo: number[]) => owner.getRepository(TelemetryReading).save(hoursAgo.map((h, i) => ({
+  const readingsAt = (hoursAgo: number[]) => seedReadings(owner, hoursAgo.map((h, i) => ({
     tenantId: TENANT, imei: IMEI, signal: 'coolant_temp_c', value: 80 + i * 10, unit: 'degC',
-    sourceTimestamp: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live' as const,
+    at: new Date(NOW.getTime() - h * HOUR), receivedAt: NOW, source: 'live',
   })));
 
   describe('@param in a formula (§4a)', () => {

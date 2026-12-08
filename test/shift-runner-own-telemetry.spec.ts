@@ -21,6 +21,7 @@ import { WorkOrder } from '../src/work/entities/work-order.entity';
 import { PredictionWorkRaiser } from '../src/work/services/prediction-work-raiser.service';
 import { bindProjectedDevice } from './bind-projected-devices';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const IST = 'Asia/Kolkata';
 const NOW = new Date('2026-09-14T09:00:00.000Z');
@@ -53,10 +54,6 @@ describeDb('the shift runner, scoring what 2.0 already holds', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    // The fixtures are pinned to August–September 2026, but the migration only builds
-    // partitions from two months before the day it runs, so a fresh database stops
-    // covering them as the calendar moves on. Build the fixture months explicitly.
-    await owner.query(`SELECT ensure_telemetry_partition('2026-08-01'::date), ensure_telemetry_partition('2026-09-01'::date)`);
     ds = await createAppDataSource();
     shifts = new ShiftService(ds);
     plants = new PlantService(ds);
@@ -73,8 +70,9 @@ describeDb('the shift runner, scoring what 2.0 already holds', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     for (const t of ['causal_chain', 'device_link_health', 'utilization_shift', 'shift_run', 'alert_event', 'alert_rule',
-      'work_order_event', 'work_order', 'work_order_counter', 'prediction', 'prediction_baseline', 'telemetry_reading',
+      'work_order_event', 'work_order', 'work_order_counter', 'prediction', 'prediction_baseline',
       'equipment_shift', 'equipment_scenario', 'client_scenario', 'signal_binding_version', 'equipment_placement_event',
       'equipment_profile', 'plant']) {
       await owner.query(`DELETE FROM "${t}"`);
@@ -102,20 +100,22 @@ describeDb('the shift runner, scoring what 2.0 already holds', () => {
   });
 
   /** Forty readings either side of 80 over the twenty days before the window: a baseline. */
-  const history = (imei: string) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     SELECT 'acme', $1, 'coolant_temp', CASE WHEN i % 2 = 0 THEN 78 ELSE 82 END, 'degC',
-            $2::timestamptz - (i + 30) * interval '12 hours', now(), 'live'
-       FROM generate_series(0, 39) i`, [imei, NOW]);
+  const history = (imei: string, source: 'live' | 'replayed' = 'live') => seedReadings(owner,
+    Array.from({ length: 40 }, (_, i) => ({
+      tenantId: 'acme', imei, signal: 'coolant_temp', value: i % 2 === 0 ? 78 : 82, unit: 'degC',
+      at: new Date(NOW.getTime() - (i + 30) * 12 * HOUR), receivedAt: new Date(), source,
+    })));
 
   /** Readings pushed into the 14th's window, every 30 seconds from 06:00 to 06:30 IST. */
-  const streamed = (imei: string, value: number, source: 'live' | 'replayed' = 'live', signal = 'coolant_temp') => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     SELECT 'acme', $1, $4, $2, 'degC', ts, ts, $3
-       FROM generate_series('2026-09-14T00:30:30Z'::timestamptz, '2026-09-14T01:00:00Z'::timestamptz, interval '30 seconds') ts`,
-    [imei, value, source, signal]);
+  const streamed = (imei: string, value: number, source: 'live' | 'replayed' = 'live', signal = 'coolant_temp') => {
+    const first = Date.parse('2026-09-14T00:30:30Z');
+    return seedReadings(owner, Array.from({ length: 60 }, (_, i) => {
+      const at = new Date(first + i * 30_000);
+      return { tenantId: 'acme', imei, signal, value, unit: 'degC', at, receivedAt: at, source };
+    }));
+  };
 
-  const telemetryCount = async () => (await owner.query(`SELECT count(*)::int AS n FROM telemetry_reading`))[0].n;
+  const telemetryCount = async () => memoryGridDb().count();
   const scoredThrough = async (code: string) => {
     const [row] = await owner.query(`SELECT scored_through FROM equipment_shift WHERE external_id = $1`, [code]);
     return row.scored_through ? new Date(row.scored_through).toISOString() : null;
@@ -172,11 +172,10 @@ describeDb('the shift runner, scoring what 2.0 already holds', () => {
   });
 
   it('5. scored only from uploaded history, the prediction says replayed, not live', async () => {
-    await history('imei-7');
-    await owner.query(`DELETE FROM telemetry_reading WHERE source_timestamp > '2026-09-13T00:00:00Z'`);
+    // Every reading uploaded, the baseline's history included: none of them is live.
+    await history('imei-7', 'replayed');
     await streamed('imei-7', 80, 'replayed');
     await shifts.create(boss, ref('DG-7'), morning);
-    await owner.query(`UPDATE telemetry_reading SET source = 'replayed'`);
     await baselines.refresh(boss, ref('DG-7'), 30, NOW);
 
     expect((await runner.run(NOW)).outcomes[0]).toMatchObject({ status: 'scored', predictions: 1 });

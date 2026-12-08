@@ -3,6 +3,7 @@ import { RequestScope } from '../src/auth/types/request-scope';
 import { BaselineService } from '../src/prediction/services/baseline.service';
 import { AvailabilityService } from '../src/utilization/services/availability.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -39,8 +40,9 @@ describeDb('device authority: the remaining readers follow the binding', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(
-      `TRUNCATE TABLE "prediction_baseline", "telemetry_reading", "signal_binding_version", "equipment_shift",
+      `TRUNCATE TABLE "prediction_baseline", "signal_binding_version", "equipment_shift",
         "device_projection", "equipment_profile" CASCADE`,
     );
     for (const id of ['A', 'B']) {
@@ -59,13 +61,13 @@ describeDb('device authority: the remaining readers follow the binding', () => {
          VALUES ('acme', $1, 'dev-x', 'c', $2, 'A', '{}'::jsonb, now(), 'live')`, [SRC, IMEI],
     );
     // Every ten minutes for the last two days: engine on, coolant at 80.
-    await owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-       SELECT 'acme', $1, s.signal, s.value, t, t, 'live'
-         FROM generate_series($2::timestamptz, $3::timestamptz, interval '10 minutes') t,
-              (VALUES ('engine_running_status', 1), ('coolant_temp', 80)) s(signal, value)`,
-      [IMEI, new Date(NOW.getTime() - 2 * DAY), new Date(NOW.getTime() - 10 * 60_000)],
-    );
+    const rows = [];
+    for (let t = NOW.getTime() - 2 * DAY; t <= NOW.getTime() - 10 * 60_000; t += 10 * 60_000) {
+      for (const [signal, value] of [['engine_running_status', 1], ['coolant_temp', 80]] as const) {
+        rows.push({ tenantId: 'acme', imei: IMEI, signal, value, at: new Date(t), source: 'live' });
+      }
+    }
+    await seedReadings(owner, rows);
   });
 
   const bind = (externalId: string, from: Date, to: Date | null = null) => owner.query(

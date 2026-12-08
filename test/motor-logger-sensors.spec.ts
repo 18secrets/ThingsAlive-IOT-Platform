@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import { MotorIngestService } from '../src/motor-ingest/motor-ingest.service';
 import { batches, MAX_BODY_BYTES, simulate } from '../scripts/motor-logger-sim';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, memoryGridDb } from './support/memory-griddb';
 
 const MIGRATION = 'MotorLoggerSensors1764200000000';
 
@@ -70,9 +71,16 @@ describeDb('motor logger sensors: from the receiver to telemetry', () => {
         [b.device_id, b.batch_id, b.first_seq, b.last_seq, b.count, new Date((b.last_seq + 1) * 1000)]);
     }
   };
-  const signals = () => owner.query(
-    `SELECT signal, count(*)::int AS n, avg(value)::float8 AS v FROM telemetry_reading WHERE imei = 'MOTOR_001' GROUP BY 1 ORDER BY 1`,
-  ).then((rows: { signal: string; n: number; v: number }[]) => new Map(rows.map((r) => [r.signal, r])));
+  const signals = async () => {
+    const by = new Map<string, { signal: string; n: number; v: number }>();
+    for (const r of memoryGridDb().all().filter((x) => x.imei === 'MOTOR_001')) {
+      const s = by.get(r.signal) ?? { signal: r.signal, n: 0, v: 0 };
+      s.v = (s.v * s.n + r.value) / (s.n + 1);
+      s.n++;
+      by.set(r.signal, s);
+    }
+    return by;
+  };
 
   beforeAll(async () => {
     owner = await createTestDataSource();
@@ -85,7 +93,8 @@ describeDb('motor logger sensors: from the receiver to telemetry', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "telemetry_reading", "device_inventory" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "motor_sensor_records", "motor_upload_log", "device_inventory" CASCADE`);
     await owner.query(`INSERT INTO "device_inventory" ("imei", "tenant_id", "state") VALUES ('MOTOR_001', 'motors', 'assigned')`);
   });
 
@@ -106,7 +115,7 @@ describeDb('motor logger sensors: from the receiver to telemetry', () => {
     expect(s.get('vibration_velocity')?.v).toBeCloseTo(1.1, 0);
     expect(s.get('vibration_velocity_max')!.v).toBeGreaterThanOrEqual(s.get('vibration_velocity')!.v);
     expect(s.get('device_load_pct')?.v).toBeCloseTo(85, -1);
-    const [{ unit }] = await owner.query(`SELECT unit FROM telemetry_reading WHERE signal = 'vibration_velocity' LIMIT 1`);
+    const [{ unit }] = memoryGridDb().all().filter((r) => r.signal === 'vibration_velocity');
     expect(unit).toBe('mm/s');
   });
 

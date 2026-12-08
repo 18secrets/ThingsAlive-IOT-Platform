@@ -47,8 +47,7 @@ import { ForecastSchedulingModule } from './forecast/forecast.scheduler';
 import { LegacyShiftMetricsModule } from './legacy/legacy-shift-metrics.module';
 import { ShiftFuelModule } from './shift-fuel/shift-fuel.module';
 import { EvaluationModule } from './evaluation/evaluation.module';
-import { TelemetryPartitionModule } from './telemetry/telemetry-partition.module';
-import { GriddbMirrorModule } from './telemetry/griddb/griddb-mirror.module';
+import { GriddbModule } from './telemetry/griddb/griddb.module';
 import { TelemetryArchiveModule } from './telemetry/archive/telemetry-archive.module';
 import { UtilizationModule } from './utilization/utilization.module';
 import { ServiceModule } from './service/service.module';
@@ -139,8 +138,7 @@ export class AppModule {
               LegacyShiftMetricsModule,
               ShiftFuelModule,
               EvaluationModule,
-              TelemetryPartitionModule,
-              GriddbMirrorModule,
+              GriddbModule,
               TelemetryArchiveModule,
               UtilizationModule,
               ServiceModule,

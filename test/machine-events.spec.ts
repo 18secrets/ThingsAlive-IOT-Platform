@@ -7,6 +7,7 @@ import { createApp } from '../src/main';
 import { eventWindow, MAX_EVENT_WINDOW_DAYS } from '../src/page/machine-events';
 import { PageService } from '../src/page/page.service';
 import { createTestDataSource, describeDb } from './db';
+import { seedReadings } from './support/memory-griddb';
 
 const SECRET = 'test-secret-machine-events';
 const ISSUER = 'things-alive-machine-events-test';
@@ -45,7 +46,6 @@ describeDb('GET /equipment/:ss/:id/events', () => {
     app = await createApp({ database: true });
     await app.init();
     pages = app.get(PageService);
-    await owner.query(`SELECT ensure_telemetry_partition('2026-11-01'::date)`);
     await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ('acme', 'acme')`);
     for (const id of ['PUMP-1', 'PUMP-2']) {
       await owner.query(
@@ -59,10 +59,9 @@ describeDb('GET /equipment/:ss/:id/events', () => {
        VALUES ('acme', $1, $2, $3, $3, '', 'physical', $4, $3, 'x', '2026-01-01', true, 'active', 'manual', 'u', '2026-01-01')`,
       [SRC, id, signal, `imei-${id}`],
     );
-    const read = (id: string, signal: string, minutesAgo: number, value: number) => owner.query(
-      `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, source_timestamp, received_at, source)
-         VALUES ('acme', $1, $2, $3, $4, $4, 'live')`, [`imei-${id}`, signal, value, new Date(NOW.getTime() - minutesAgo * MIN)],
-    );
+    const read = (id: string, signal: string, minutesAgo: number, value: number) => seedReadings(owner, [{
+      tenantId: 'acme', imei: `imei-${id}`, signal, value, at: new Date(NOW.getTime() - minutesAgo * MIN), source: 'live',
+    }]);
     for (const s of ['motor_starts', 'trip_overload', 'trip_supply', 'trip_overtemp', 'supply_voltage_min', 'supply_voltage_max']) {
       await bind('PUMP-1', s);
     }

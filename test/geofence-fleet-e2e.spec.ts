@@ -13,6 +13,7 @@ import { haversineM, insideZone, LngLat } from '../src/geofence/geometry';
 import { createApp } from '../src/main';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { createTestDataSource, describeDb } from './db';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 
 const SECRET = 'test-secret-geofence-fleet';
 const ISSUER = 'things-alive-geofence-fleet-test';
@@ -141,17 +142,14 @@ describeDb('QGEO2: fleet map, end to end', () => {
     });
   };
   /** The logger said something recently: the machine is online. */
-  const reported = (externalId: string, at: Date) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-       VALUES ('acme', $1, 'engine_load', 50, '%', $2, $2, 'simulated')`,
-    [imeiOf(externalId), at],
-  );
+  const reported = (externalId: string, at: Date) => seedReadings(owner, [
+    { tenantId: 'acme', imei: imeiOf(externalId), signal: 'engine_load', value: 50, unit: '%', at, source: 'simulated' },
+  ]);
 
   beforeAll(async () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await owner.query(`SELECT ensure_telemetry_partition('2026-10-01'::date)`);
     process.env.AUTH_JWT_SECRET = SECRET;
     process.env.AUTH_JWT_ISSUER = ISSUER;
     process.env.AUTH_TENANT_CLAIM = 'client_id';
@@ -166,7 +164,8 @@ describeDb('QGEO2: fleet map, end to end', () => {
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE TABLE "geofence_visit", "geofence_zone", "domain_event", "telemetry_reading",
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE TABLE "geofence_visit", "geofence_zone", "domain_event",
       "signal_binding_version", "device_inventory", "equipment_profile", "plant" CASCADE`);
     [{ id: siteId }] = await owner.query(`INSERT INTO plant (tenant_id, code, name) VALUES ('acme', 'VIZAG', 'Vizag yard') RETURNING id`);
     [{ id: otherSiteId }] = await owner.query(`INSERT INTO plant (tenant_id, code, name) VALUES ('acme', 'PUNE', 'Pune yard') RETURNING id`);
@@ -208,10 +207,13 @@ describeDb('QGEO2: fleet map, end to end', () => {
   it('two position top-ups at once both settle, and each position is written once', async () => {
     const results = await Promise.allSettled([topUp(), topUp()]);
     expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
-    const [{ dupes }] = await owner.query(
-      `SELECT count(*)::int AS dupes FROM (SELECT 1 FROM telemetry_reading GROUP BY imei, signal, source_timestamp HAVING count(*) > 1) d`,
-    );
-    expect(dupes).toBe(0);
+    // A GridDB key holds one row whatever happens, so "once" is what the two calls
+    // claimed between them: exactly the positions stored, none counted twice.
+    const claimed = results.flatMap((x) => Object.values((x as PromiseFulfilledResult<{ positions: Record<string, number> }>).value.positions))
+      .reduce((a, n) => a + n, 0);
+    const stored = memoryGridDb().all('acme').filter((x) => x.signal === 'latitude' || x.signal === 'longitude').length;
+    expect(stored).toBeGreaterThan(0);
+    expect(claimed).toBe(stored);
     expect(await owner.query(`SELECT count(*)::int AS n FROM geofence_zone`)).toEqual([{ n: 2 }]);
   });
 
@@ -258,11 +260,9 @@ describeDb('QGEO2: fleet map, end to end', () => {
       for (const id of [ON_SITE, TRESPASSER]) await reported(id, new Date(t - 60_000));
       await topUp(new Date(t));
     }
-    const readings = await owner.query(
-      `SELECT imei, signal, value, source_timestamp AS "sourceTimestamp" FROM telemetry_reading
-        WHERE imei = $1 AND signal IN ('latitude', 'longitude')`,
-      [imeiOf(TRESPASSER)],
-    );
+    const readings = memoryGridDb().all('acme')
+      .filter((x) => x.imei === imeiOf(TRESPASSER) && (x.signal === 'latitude' || x.signal === 'longitude'))
+      .map((x) => ({ imei: x.imei, signal: x.signal, value: x.value, sourceTimestamp: x.at }));
     await tracker.trackWindow({
       tenantId: 'acme', sourceSystem: 'ta-2.0', externalId: TRESPASSER, start: istAt(9), end: istAt(12),
       readings: readings.map((r: { imei: string; signal: string; value: number; sourceTimestamp: Date }) =>

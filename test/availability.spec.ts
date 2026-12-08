@@ -6,11 +6,11 @@ import { DeviceProjection } from '../src/projection/entities/device-projection.e
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { EquipmentShift } from '../src/shift/entities/equipment-shift.entity';
 import { ShiftDefinition, Weekday } from '../src/shift/services/shift-window';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { aggregateAvailability, Availability, computeAvailability } from '../src/utilization/services/availability';
 import { AvailabilityService } from '../src/utilization/services/availability.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
 import { bindProjectedDevice } from './bind-projected-devices';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -20,8 +20,8 @@ const EVERY_DAY: Weekday[] = [0, 1, 2, 3, 4, 5, 6];
 const DAY_SHIFT: ShiftDefinition = { startMinute: 480, endMinute: 960, days: EVERY_DAY, timeZone: 'UTC' };
 
 /**
- * A day a week ago, at UTC midnight. Relative rather than pinned: telemetry is
- * partitioned from a couple of months back, and a pinned date is the time bomb
+ * A day a week ago, at UTC midnight. Relative rather than pinned: telemetry ages
+ * out of the store after its retention, and a pinned date is the time bomb
  * `recommendation.spec.ts` turned into once the calendar passed it (fix/ci-green).
  */
 const DAY = (() => {
@@ -180,7 +180,6 @@ describeDb('availability: the service against Postgres, as ta_app', () => {
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [DAY.toISOString().slice(0, 10)]);
     ds = await createAppDataSource();
     service = new AvailabilityService(ds);
   }, 30_000);
@@ -188,7 +187,8 @@ describeDb('availability: the service against Postgres, as ta_app', () => {
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    for (const t of ['telemetry_reading', 'equipment_shift', 'device_projection', 'equipment_profile']) {
+    await clearReadings(owner);
+    for (const t of ['equipment_shift', 'device_projection', 'equipment_profile']) {
       await owner.query(`DELETE FROM "${t}"`);
     }
   });
@@ -218,9 +218,9 @@ describeDb('availability: the service against Postgres, as ta_app', () => {
       });
     }
     if (opts.readings?.length) {
-      await m.getRepository(TelemetryReading).save(opts.readings.map((r) => ({
+      await seedReadingsIn(m, opts.readings.map((r) => ({
         tenantId, imei, signal: r.signal, value: r.value, unit: null,
-        sourceTimestamp: new Date(r.sourceTimestamp), receivedAt: new Date(), source: 'live' as const,
+        at: new Date(r.sourceTimestamp), receivedAt: new Date(), source: 'live',
       })));
     }
   });

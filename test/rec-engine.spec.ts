@@ -18,8 +18,8 @@ import { PageService } from '../src/page/page.service';
 import { RecEngineService } from '../src/rec-engine/rec-engine.service';
 import { runTenantSpanning, withTenantId } from '../src/scope/tenant-session';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const SECRET = 'test-secret-rec-engine';
@@ -77,8 +77,9 @@ describeDb('rec engine: detect, attribute, precedent, gap, cost', () => {
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "rec_evidence_bundle", "telemetry_reading", "signal_binding_version", "alert_event", "alert_rule",
+      TRUNCATE TABLE "rec_evidence_bundle", "signal_binding_version", "alert_event", "alert_rule",
         "work_order", "equipment_service_record", "tenant_parameter", "incident", "client_equipment_class_layout",
         "client_equipment_class_recommendation", "client_equipment_class_failure_mode", "client_equipment_class",
         "equipment_profile", "equipment_class_sensor_requirement", "equipment_class_profile", "plant"
@@ -129,10 +130,10 @@ describeDb('rec engine: detect, attribute, precedent, gap, cost', () => {
         });
         if (opts.silent?.includes(s)) continue;
         const ago = opts.stale?.includes(s) ? 2 * HOUR : 0.05 * HOUR;
-        await m.getRepository(TelemetryReading).save({
-          tenantId: tenant, imei, signal: s, value: 50, unit: 'u', sourceTimestamp: new Date(NOW.getTime() - ago),
-          receivedAt: NOW, source: 'live' as const,
-        });
+        await seedReadingsIn(m, [{
+          tenantId: tenant, imei, signal: s, value: 50, unit: 'u', at: new Date(NOW.getTime() - ago),
+          receivedAt: NOW, source: 'live',
+        }]);
       }
     });
     return { ref: { sourceSystem: SS, externalId }, id };

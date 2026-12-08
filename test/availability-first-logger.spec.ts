@@ -5,6 +5,7 @@ import { ShiftDefinition, Weekday } from '../src/shift/services/shift-window';
 import { computeAvailability } from '../src/utilization/services/availability';
 import { AvailabilityService, firstLoggerBoundAt } from '../src/utilization/services/availability.service';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
+import { clearReadings, seedReadings } from './support/memory-griddb';
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -12,7 +13,7 @@ const EVERY_DAY: Weekday[] = [0, 1, 2, 3, 4, 5, 6];
 /** 08:00–16:00 UTC, every day. */
 const DAY_SHIFT: ShiftDefinition = { startMinute: 480, endMinute: 960, days: EVERY_DAY, timeZone: 'UTC' };
 
-/** UTC midnight eight days ago, so the week below sits inside the telemetry partitions. */
+/** UTC midnight eight days ago: the week below ends just before the real clock's now. */
 const D0 = (() => {
   const d = new Date(Date.now() - 8 * 24 * HOUR);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
@@ -82,9 +83,6 @@ describeDb('availability from the first bound logger, through the service', () =
     owner = await createTestDataSource();
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
-    for (let d = 0; d <= 8; d += 1) {
-      await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [at(d * 24).toISOString().slice(0, 10)]);
-    }
     ds = await createAppDataSource();
     service = new AvailabilityService(ds);
   }, 60_000);
@@ -92,7 +90,8 @@ describeDb('availability from the first bound logger, through the service', () =
   afterAll(async () => { await ds?.destroy(); await owner?.destroy(); });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "telemetry_reading", "signal_binding_version", "equipment_shift" CASCADE`);
+    await clearReadings(owner);
+    await owner.query(`TRUNCATE "signal_binding_version", "equipment_shift" CASCADE`);
     await owner.query(`DELETE FROM "equipment_profile"`);
     await owner.query(
       `INSERT INTO equipment_profile (tenant_id, source_system, external_id, tier, readiness, status)
@@ -102,11 +101,9 @@ describeDb('availability from the first bound logger, through the service', () =
        VALUES ($1, 'ta-2.0', 'PUMP-1', 'Day', 480, 960, '{0,1,2,3,4,5,6}', 'UTC', 'active')`, [TENANT]);
   });
 
-  const readings = (imei: string, rows: WindowReading[]) => owner.query(
-    `INSERT INTO telemetry_reading (tenant_id, imei, signal, value, unit, source_timestamp, received_at, source)
-     SELECT $1, $2, r.signal, r.value, null, r.at, now(), 'live'
-       FROM jsonb_to_recordset($3::jsonb) AS r(signal text, value float8, at timestamptz)`,
-    [TENANT, imei, JSON.stringify(rows.map((r) => ({ signal: r.signal, value: r.value, at: r.sourceTimestamp })))]);
+  const readings = (imei: string, rows: WindowReading[]) => seedReadings(owner, rows.map((r) => ({
+    tenantId: TENANT, imei, signal: r.signal, value: r.value, at: new Date(r.sourceTimestamp), receivedAt: new Date(),
+  })));
 
   it('a pump whose logger was bound on the last morning is judged on that day\'s shift alone', async () => {
     await bind('862360079349887', at(6 * 24 + 7));

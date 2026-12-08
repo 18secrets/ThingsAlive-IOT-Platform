@@ -1,7 +1,10 @@
 import { DataSource } from 'typeorm';
 import { MotorRecordRetentionScheduler, motorRetentionDays } from '../src/motor-ingest/motor-record-retention.scheduler';
 import { ArchiveStorage } from '../src/telemetry/archive/archive-storage';
-import { HOT_DAYS, TelemetryArchiveService, hotDays } from '../src/telemetry/archive/telemetry-archive.service';
+import { HOT_DAYS, hotDays } from '../src/telemetry/archive/telemetry-archive.service';
+import { GriddbExpiryService } from '../src/telemetry/griddb/griddb-expiry.service';
+import { ExpiryStore } from '../src/telemetry/griddb/griddb-store';
+import { clearReadings, memoryGridDb, seedReadings } from './support/memory-griddb';
 import { createAppDataSource, createTestDataSource, describeDb, undoMigrationNamed } from './db';
 
 const MIGRATION = 'MotorRecordRetention1766600000000';
@@ -12,6 +15,16 @@ const NO_BUCKET: ArchiveStorage = {
   configured: true,
   put: () => Promise.reject(new Error('nothing should be exported here')),
   get: () => Promise.reject(new Error('nothing should be read back here')),
+};
+
+/** Never reached either: a refused window stops the pass before GridDB is counted or dropped. */
+const NO_GRIDDB: ExpiryStore = {
+  ping: () => Promise.resolve(),
+  write: () => Promise.reject(new Error('nothing should be written here')),
+  window: () => Promise.reject(new Error('nothing should be read here')),
+  newest: () => Promise.reject(new Error('nothing should be read here')),
+  count: () => Promise.reject(new Error('nothing should be counted here')),
+  drop: () => Promise.reject(new Error('nothing should be dropped here')),
 };
 
 /**
@@ -41,16 +54,19 @@ describeDb('data retention: a shorter hot window, and raw motor readings pruned'
 
   describe('telemetry hot window', () => {
     const NOW = new Date('2026-11-30T09:00:00.000Z');
-    let archive: TelemetryArchiveService;
+    let expiry: GriddbExpiryService;
 
+    // A reading in each month, so each is a month GridDB holds: the expiry's candidates
+    // come from the catalog, where the Postgres pass's came from its partitions.
     beforeEach(async () => {
-      for (const month of ['2026-08-01', '2026-09-01', '2026-10-01', '2026-11-01']) {
-        await owner.query(`SELECT ensure_telemetry_partition($1::date)`, [month]);
-      }
-      archive = new TelemetryArchiveService(ds, NO_BUCKET);
+      await clearReadings(owner);
+      await seedReadings(owner, ['2026-08-15', '2026-09-15', '2026-10-15', '2026-11-15'].map((d) => ({
+        tenantId: 'acme', imei: 'IMEI-R', signal: 'current', value: 1, at: new Date(`${d}T00:00:00Z`),
+      })));
+      expiry = new GriddbExpiryService(ds, NO_BUCKET, NO_GRIDDB);
     });
 
-    const eligible = async () => (await archive.eligibleMonths(NOW)).map((d) => d.toISOString().slice(0, 7));
+    const eligible = async () => (await expiry.eligibleMonths(NOW)).map((d) => d.toISOString().slice(0, 7));
 
     it('unset, it is D14\'s 90 days: August goes, September stays', async () => {
       expect(hotDays()).toBe(HOT_DAYS);
@@ -68,9 +84,9 @@ describeDb('data retention: a shorter hot window, and raw motor readings pruned'
 
     it('a window under 31 days is refused, and the pass archives nothing', async () => {
       process.env.TELEMETRY_HOT_DAYS = '6';
-      await expect(archive.run(NOW)).rejects.toThrow(/TELEMETRY_HOT_DAYS="6"/);
-      const left = await owner.query(`SELECT to_regclass('telemetry_reading_2026_08') AS t`);
-      expect(left[0].t).not.toBeNull();
+      await expect(expiry.run(NOW)).rejects.toThrow(/TELEMETRY_HOT_DAYS="6"/);
+      expect(memoryGridDb().count()).toBe(4);
+      expect(await owner.query(`SELECT count(*)::int AS n FROM telemetry_archive`)).toEqual([{ n: 0 }]);
     });
 
     it('a value that is not a whole number is refused rather than read as something else', () => {

@@ -31,7 +31,7 @@ modules the layer prompts reference (`physics.py`, `prediction.py`, `agents.py`,
 | device-catalog | `src/device-catalog` | `sensor`, `sensor_category`, `tool_mapping` reference data | code, **no spec** |
 | inventory | `src/inventory` | device pool, assign/claim/release/retire, `device_inventory` | code + `inventory.spec.ts` |
 | projection | `src/projection` | read-only mirrors: `equipment_projection`, `device_projection`, `sensor_map_projection`, `tenant_map`, rejections | code + `projection.spec.ts` |
-| telemetry | `src/telemetry` | ingest, `telemetry_reading`, dedupe by IMEI | code + `tier1.spec.ts` |
+| telemetry | `src/telemetry` | ingest, readings in GridDB behind the `TelemetryStore` port (D65), dedupe by IMEI | code + `tier1.spec.ts` |
 | legacy | `src/legacy` | bounded **read-only** adapter to the 1.0 telemetry database | code; blocked on `LEGACY_DB_*` |
 | shift | `src/shift` | `equipment_shift`, `shift_run` ledger, late arrivals, watermarks | code + `shift*.spec.ts` |
 | prediction | `src/prediction` | scoring runtime, `prediction`, `prediction_baseline`, influence model | code + `prediction.spec.ts`, `influence.spec.ts` |
@@ -64,7 +64,7 @@ recorded as the mechanism — this is an answer, not a gap.
 
 `sensor_map_projection` mirrors the upstream sensor map keyed `(source_system, external_id)`
 carrying `imei`, `signal`, `sensor_name`, `unit`, `tenant_id`. Telemetry ingest uses it for
-exactly one purpose: resolving a tenant from an IMEI. `telemetry_reading` then stores the
+exactly one purpose: resolving a tenant from an IMEI. GridDB then stores the reading (D65), with the
 signal as a **string taken from the payload**. Equipment-to-signal is therefore inferred at
 query time, through the device claim in `device_inventory` plus a string match.
 

@@ -17,8 +17,8 @@ import { SensorMapProjection } from '../src/projection/entities/sensor-map-proje
 import { runTenantSpanning } from '../src/scope/tenant-session';
 import { SignalBindingVersion } from '../src/signal-binding/entities/signal-binding-version.entity';
 import { SignalBindingService } from '../src/signal-binding/services/signal-binding.service';
-import { TelemetryReading } from '../src/telemetry/telemetry-reading.entity';
 import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+import { clearReadings, seedReadingsIn } from './support/memory-griddb';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -65,8 +65,9 @@ describeDb('the binding is the device authority', () => {
   afterAll(async () => { await app?.close(); await owner?.destroy(); });
 
   beforeEach(async () => {
+    await clearReadings(owner);
     await owner.query(`
-      TRUNCATE TABLE "telemetry_reading", "signal_binding_version", "device_projection", "device_inventory",
+      TRUNCATE TABLE "signal_binding_version", "device_projection", "device_inventory",
         "sensor_map_projection", "client_equipment_class_layout", "client_formula", "client_equipment_class",
         "equipment_profile", "equipment_class_sensor_requirement", "equipment_class_profile"
       RESTART IDENTITY CASCADE`);
@@ -144,10 +145,8 @@ describeDb('the binding is the device authority', () => {
       discoveredFrom: null, discoveredBy: 'manual', approvedBy: 'u', approvedAt: NOW,
     }));
 
-  const seedReadings = (imei: string, value: number, ats: Date[]) => fixture((m) => m.getRepository(TelemetryReading).save(
-    ats.map((sourceTimestamp) => ({
-      tenantId: 'acme', imei, signal: SIGNAL, value, unit: UNIT, sourceTimestamp, receivedAt: sourceTimestamp, source: 'live' as const,
-    })),
+  const seedReadings = (imei: string, value: number, ats: Date[]) => fixture((m) => seedReadingsIn(m,
+    ats.map((at) => ({ tenantId: 'acme', imei, signal: SIGNAL, value, unit: UNIT, at })),
   ));
 
   const ago = (ms: number, from = NOW) => new Date(from.getTime() - ms);
