@@ -87,7 +87,9 @@ describeDb('vani: the fuller account snapshot', () => {
     await scored('DG-01', 'bearing-wear', 'high', daysAgo(1));
     const { body } = await push({});
     expect(body.machines).toEqual([
-      { machine_id: 'dg-01', name: 'Diesel Generator DG-01', status: 'One open alert: Bearing vibration high' },
+      // `state` repeats `status` under the spec's name, which the live service reads (8 Dec).
+      { machine_id: 'dg-01', name: 'Diesel Generator DG-01', status: 'One open alert: Bearing vibration high',
+        state: 'One open alert: Bearing vibration high' },
     ]);
   });
 

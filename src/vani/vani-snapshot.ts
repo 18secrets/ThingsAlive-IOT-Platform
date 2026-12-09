@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
+import { healthCardSentence } from '../machine-health/health-score';
 import { healthIn, healthKey } from '../machine-health/machine-health';
 import { runTenantSpanning } from '../scope/tenant-session';
 import { VaniBreaker } from './vani-breaker';
@@ -14,8 +15,12 @@ export interface SnapshotMachine {
   machine_id: string;
   name: string;
   status: string;
+  /** `status` again, under the Machine Lane Spec's name (§4.1), which the live service reads. */
+  state: string;
   /** 0–100 (D63), only when 2.0 can score the machine; left out when it cannot, never 0 or 100. */
   health_score?: number;
+  /** The score as one spoken sentence (D63), under the spec's name; present exactly when `health_score` is. */
+  health_card_summary?: string;
   /** The rest only with `VANI_SNAPSHOT_DETAIL=true` (D61, Lane C). */
   recent_alerts?: SnapshotAlert[];
   open_work_orders?: SnapshotWorkOrder[];
@@ -188,19 +193,28 @@ export async function snapshotMachines(
   );
   const health = await healthIn(m, tenantId,
     rows.map((r) => ({ sourceSystem: r.source_system, externalId: r.external_id })), now);
-  const machines: SnapshotMachine[] = rows.map((r) => ({
-    machine_id: r.machine_id,
-    name: r.spoken_name,
-    status: r.open === 0
+  const machines: SnapshotMachine[] = rows.map((r) => {
+    const status = r.open === 0
       ? 'No open alerts'
       : r.open === 1
         ? `One open alert: ${r.worst}`
-        : `${r.open} open alerts, the most serious: ${r.worst}`,
-    ...(() => {
-      const score = health.get(healthKey({ sourceSystem: r.source_system, externalId: r.external_id }))?.score;
-      return score === null || score === undefined ? {} : { health_score: score };
-    })(),
-  }));
+        : `${r.open} open alerts, the most serious: ${r.worst}`;
+    const h = health.get(healthKey({ sourceSystem: r.source_system, externalId: r.external_id }));
+    const card = h ? healthCardSentence(h) : null;
+    return {
+      machine_id: r.machine_id,
+      name: r.spoken_name,
+      // Twice: `status` is the guide's name, `state` the one the live service reads
+      // (Machine Lane Spec §4.1 reuses the call packet's schema). Vani read neither of
+      // ours before, so an inbound review named the machine and said nothing about it.
+      status,
+      state: status,
+      // The number for the guide, the sentence for the spec's `health_card_summary`,
+      // which is what gets spoken. Both left out together when there is no score.
+      ...(h?.score === null || h?.score === undefined ? {} : { health_score: h.score }),
+      ...(card ? { health_card_summary: card } : {}),
+    };
+  });
   if (!detail) return machines;
 
   // Tenant-spanning connection, so every query names the tenant itself.

@@ -85,9 +85,28 @@ day, held by `uq_vani_call_prediction_day`.
   (good 80+, watch 60–79, act under 60), computed on request and not stored, so there is
   no history to see a band crossed in. A crossing call needs the score kept per machine
   first; the call packet already carries `health_card` on alert calls.
-- Vani's guide shows `context.prediction` as text; the spec shows an object. We send
-  text, as the guide does, plus a separate `confidence`. Not yet sent to the live
-  service: confirm with Deepak that it accepts this `trigger_action` body first.
+- Vani's guide shows `context.prediction` as text; the spec shows an object. Since
+  9 Dec we send the spec's object `{statement, confidence}`, plus `confidence` on its
+  own: the live service drops a text prediction (see "Spec field names" below).
+  Not yet sent to the live service: confirm with Deepak that it accepts this
+  `trigger_action` body first.
+
+### Spec field names, sent alongside the guide's (9 Dec 2026)
+
+The 8 Dec test call showed the live service reads the Machine Lane Spec's §3.2 names
+and silently drops the Integration Guide's §6.2 ones, so the agent had the rule's title
+and nothing about the reading. Until Vani accepts both, 2.0 sends both:
+
+| Where | Guide's name (kept) | Spec's name (added) |
+|---|---|---|
+| Alert call `context` | `summary` | `notes`, the same sentence |
+| Alert call `context` | `health_card` | `health_card_summary`, the same sentence |
+| Prediction call `context` | `prediction` (text) | `prediction` becomes `{statement, confidence}` |
+| Snapshot machine | `status` | `state`, the same line |
+| Snapshot machine | `health_score` | `health_card_summary`, the score as a sentence (D63) |
+
+The snapshot's hash covers these fields, so every linked account is pushed once more
+on the first pass after deploy.
 
 ## Lane C — the fuller snapshot (D61), built 2026-11-06, off by default
 

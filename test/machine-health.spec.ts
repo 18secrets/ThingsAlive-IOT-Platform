@@ -139,6 +139,22 @@ describeDb('machine health: read from the platform', () => {
       expect(row.request.context.health_card).toBe('Health score 60 of 100: one open alert.');
     });
 
+    // The live service reads the Machine Lane Spec's names, not the guide's; on 8 Dec the
+    // card under `health_card` alone never reached the agent.
+    it('says the same card under the spec\'s name, on the call and in the snapshot', async () => {
+      await linkVani();
+      const [{ id }] = await alert('usa-test', 'DG-01', 'critical', 'open', 'Oil pressure lost');
+      const a = await owner.getRepository(AlertEvent).findOneByOrFail({ id });
+      await withTenantId(app, 'usa-test', (m) => queueVaniCalls(m, 'usa-test', [a]));
+      const [row] = await owner.query(`SELECT request FROM vani_call WHERE alert_event_id = $1`, [id]);
+      expect(row.request.context.health_card_summary).toBe(row.request.context.health_card);
+
+      const machines = await withTenantId(app, 'usa-test', (m) => snapshotMachines(m, 'usa-test', false, NOW));
+      expect(machines.find((x) => x.machine_id === 'dg-01'))
+        .toMatchObject({ health_score: 60, health_card_summary: 'Health score 60 of 100: one open alert.' });
+      expect(machines.find((x) => x.machine_id === 'dg-02')).not.toHaveProperty('health_card_summary');
+    });
+
     it('leaves the card off a call about a machine it cannot score', async () => {
       await linkVani();
       const [{ id }] = await alert('usa-test', 'DG-02', 'critical');
