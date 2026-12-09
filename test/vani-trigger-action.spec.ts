@@ -113,7 +113,11 @@ describeDb('vani: calls about predictions that raised no alert', () => {
         context: {
           alert_title: 'bearing wear risk on Diesel Generator DG-01',
           summary: expect.stringContaining('at high risk, 71 out of 100, with 2 signals outside their normal range'),
-          prediction: expect.stringContaining('It was read from every signal that prediction uses.'),
+          // The spec's object: the live service drops a plain-text prediction (8 Dec).
+          prediction: {
+            statement: expect.stringContaining('It was read from every signal that prediction uses.'),
+            confidence: 'full',
+          },
           confidence: 'full',
         },
       });

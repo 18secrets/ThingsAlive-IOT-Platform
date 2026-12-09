@@ -104,8 +104,11 @@ export async function queueVaniPredictionCalls(
           context: {
             alert_title: `${name} risk on ${link.spoken_name}`,
             summary: statement,
-            prediction: statement,
-            // Its own field (D61): how much of the machine the prediction was read from.
+            // An object, as the Machine Lane Spec (§3.2) has it: the live service drops a
+            // plain-text prediction, which is the guide's (§6.2) form, so a call built the
+            // guide's way reached the customer as a title and nothing else.
+            prediction: { statement, confidence: p.confidence },
+            // Its own field too (D61): how much of the machine the prediction was read from.
             confidence: p.confidence,
           },
           ...(link.callback_url ? { callback_url: link.callback_url } : {}),

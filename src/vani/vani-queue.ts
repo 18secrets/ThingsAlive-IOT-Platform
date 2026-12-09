@@ -56,6 +56,7 @@ async function queueOne(m: EntityManager, tenantId: string, alert: AlertEvent): 
   );
   const recommendedAction = rule?.recommended_action?.trim() || null;
   const healthCard = await healthCardFor(m, tenantId, alert);
+  const summary = speakableSummary(alert, link.spoken_name);
 
   const severity = vaniSeverity(alert.severity);
   const request = {
@@ -74,15 +75,22 @@ async function queueOne(m: EntityManager, tenantId: string, alert: AlertEvent): 
     // more: a prediction window or a health score that 2.0 did not record would be
     // words put in Vani's mouth. The recommended action is sent only when someone
     // wrote one on the rule (`1765800000000-AlertRecommendedAction.ts`).
+    //
+    // Under both documents' names. The guide (§6.2) says `summary` and `health_card`;
+    // the live service reads the Machine Lane Spec's (§3.2) `notes` and
+    // `health_card_summary`, and silently dropped the guide's on the 8 Dec test call —
+    // the agent had the rule's title and nothing about the reading. Sending both keeps
+    // the call whole whichever one Vani reads, until the two documents agree.
     context: {
       alert_title: alert.ruleName,
       // Said aloud, so composed from the alert's evidence rather than the engine's
       // screen wording (`vani-speech.ts`).
-      summary: speakableSummary(alert, link.spoken_name),
+      summary,
+      notes: summary,
       ...(recommendedAction ? { recommended_action: recommendedAction } : {}),
       // The machine's health score now, with this alert in it (D63). Left out when the
       // machine cannot be scored: Vani says nothing about health rather than a guess.
-      ...(healthCard ? { health_card: healthCard } : {}),
+      ...(healthCard ? { health_card: healthCard, health_card_summary: healthCard } : {}),
     },
     ...(link.callback_url ? { callback_url: link.callback_url } : {}),
   };

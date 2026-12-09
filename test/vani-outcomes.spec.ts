@@ -124,7 +124,8 @@ describeDb('vani: snapshots out, outcomes in', () => {
           account_id: 'usa-test-01',
           generated_at: now.toISOString(),
           // DG-02 is not linked, so Vani never hears of it. No health_score: 2.0 has none.
-          machines: [{ machine_id: 'dg-01', name: 'Diesel Generator DG-01', status: 'No open alerts' }],
+          // `state` repeats `status` under the spec's name, which the live service reads (8 Dec).
+          machines: [{ machine_id: 'dg-01', name: 'Diesel Generator DG-01', status: 'No open alerts', state: 'No open alerts' }],
         },
       }]);
       expect((await pusher.pass(new Date())).unchanged).toBe(1);

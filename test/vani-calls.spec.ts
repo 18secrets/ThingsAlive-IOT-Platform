@@ -120,6 +120,8 @@ describeDb('vani calls: queued with the alert, sent once', () => {
         context: {
           alert_title: 'Main bearing temperature rising',
           summary: 'Main bearing temperature up 9 degrees over 72 hours',
+          // The same sentence under the spec's name, which the live service reads (8 Dec).
+          notes: 'Main bearing temperature up 9 degrees over 72 hours',
         },
         callback_url: 'https://api.example.test/api/v1/vani/outcome-callback',
       });
