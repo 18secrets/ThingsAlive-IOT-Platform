@@ -8,7 +8,10 @@
 > inside this repository re-links the platform), then from there run
 > `railway up <path to this repo>/vani-service --path-as-root`. Keep
 > `.python-version` (3.12): Railway's default builder now uses Python 3.13, which has no
-> `audioop`, and the service crashes on start without it. The handover notes and the
+> `audioop`, and the service crashes on start without it. pyenv reads the same file, so
+> run the offline suites (`scripts/test_*.py`) with a Python 3.12 virtualenv
+> **activated**: some tests start helper scripts through `python3`, and without the
+> venv on `PATH` pyenv answers "version 3.12 is not installed". The handover notes and the
 > fixes made on 10 Dec are in `docs/handover/`.
 
 Vani is the AI voice of **Things Alive Solutions** (system: Things AI; caller-ID
