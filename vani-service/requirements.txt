@@ -1,0 +1,11 @@
+# Vani service — versions present in the build environment (Oct 28, 2026).
+# Adapters are written against exactly these SDK surfaces.
+fastapi==0.162.0
+python-multipart==0.0.32
+uvicorn[standard]==0.54.0
+websockets==17.3
+python-dotenv==1.2.4
+httpx==0.28.1
+google-genai==2.33.0
+deepgram-sdk==7.16.0
+openai==3.41.0

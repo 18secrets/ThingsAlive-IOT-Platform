@@ -2,6 +2,8 @@
 # source and its dependency tree inside the backend image only makes the image bigger
 # and the attack surface wider.
 frontend/
+# Vani is its own Python service, deployed to its own Railway project (vani-service/README.md).
+vani-service/
 node_modules/
 dist/
 .git/
