@@ -3524,6 +3524,7 @@ async def test_machine_lane() -> None:
     real_settings = appmod.settings
     real_place = appmod.place_outbound_call
     real_post = appmod.post_outcome_callback
+    real_dry_run = appmod.DRY_RUN
     placed: list[tuple[str, str]] = []
     callbacks: list[tuple[str, dict]] = []
 
@@ -3549,6 +3550,13 @@ async def test_machine_lane() -> None:
     )
     appmod.place_outbound_call = fake_place
     appmod.post_outcome_callback = fake_post
+    # These checks dial (through fake_place), so they need the live
+    # dial path. app.DRY_RUN is read from VANI_DRY_RUN once, at import,
+    # and section D sets that variable before importing the app in this
+    # same process — left alone, every dial here registered as a dry
+    # run and five checks failed for a reason that had nothing to do
+    # with the machine lane.
+    appmod.DRY_RUN = False
     client = TestClient(appmod.app, raise_server_exceptions=False)
     saved_api = os.environ.get("VANI_API_TOKEN")
     saved_plat = os.environ.get("VANI_PLATFORM_TOKEN")
@@ -3877,6 +3885,7 @@ async def test_machine_lane() -> None:
         appmod.settings = real_settings
         appmod.place_outbound_call = real_place
         appmod.post_outcome_callback = real_post
+        appmod.DRY_RUN = real_dry_run
         if saved_api is None:
             os.environ.pop("VANI_API_TOKEN", None)
         else:
