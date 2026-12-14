@@ -203,6 +203,50 @@ def test_snapshot_detail() -> None:
           == "- DG-02 — No open alerts")
 
 
+def test_prompt_fits_engine() -> None:
+    print("-- 6: a big account fits Deepgram's 25,000-character prompt --")
+    from vani.prompts import PROMPT_CHAR_LIMIT, _snapshot_machine_lines, build_customer_inbound_system_prompt
+
+    account = {"account_id": "usa-test-01", "account_name": "USA Test Client", "contact_name": "Deepak Panguluri",
+               "machines": []}
+    names = ["Excessive Fuel Consumption Rate", "Coolant Thermal Runaway Drift",
+             "Engine Lubrication & Low Oil Pressure", "High Engine Stress & Duty Fatigue", "Hydraulic Circuit Heat Soak"]
+
+    def fleet(n: int) -> dict:
+        return {"generated_at": "2026-12-14T08:00:00Z", "machines": [{
+            "machine_id": f"m{i}", "name": f"Concrete Pump BSA 2109 HD {3100000 + i}", "state": "No open alerts",
+            "health_score": 80, "health_card_summary": "Health score 80 of 100: a prediction showing rising risk.",
+            "open_work_orders": [{"title": "concrete-pump-coolant-drift: risk 100 when raised", "status": "created",
+                                  "due_at": "2026-10-29T00:00:00Z"}],
+            "open_predictions": [{"scenario": names[0], "severity": "none", "risk_score": 30, "confidence": "full"}],
+            "prediction_scores": [{"scenario": n, "severity": "high" if (i, j) == (3, 1) else "none",
+                                   "risk_score": 80 if (i, j) == (3, 1) else 10 + j, "confidence": "full"}
+                                  for j, n in enumerate(names)],
+        } for i in range(n)]}
+
+    def prompt(snap: dict) -> str:
+        return build_customer_inbound_system_prompt(account, snap, time_a="", time_b="", ask_platform=True)
+
+    p = prompt(fleet(84))
+    check("6: an 84-machine demo account stays under the engine's limit", len(p) <= PROMPT_CHAR_LIMIT, str(len(p)))
+    check("6: every machine is still listed, every scenario named once in a legend",
+          all(f"BSA 2109 HD {3100000 + i}" in p for i in range(84))
+          and "S2 = Coolant Thermal Runaway Drift" in p and p.count("Coolant Thermal Runaway Drift") == 1, p[-600:])
+    check("6: an elevated score is marked, a quiet one is just its number",
+          "S2 80 HIGH" in p and "S1 10, S2 11, S3 12" in p, p[-600:])
+    check("6: jobs are counted with the earliest due date", "1 open job, earliest due 2026-10-29" in p)
+
+    big = prompt(fleet(400))
+    check("6: an account too big even compact is cut under the limit, and says so",
+          len(big) <= PROMPT_CHAR_LIMIT and "more machines not listed here; look any of them up with ask_platform" in big,
+          str(len(big)))
+
+    small = _snapshot_machine_lines(fleet(1))
+    check("6: a small account keeps the full form, with every scenario's score on one line",
+          "Prediction scores (risk out of 100): Excessive Fuel Consumption Rate 10, Coolant Thermal Runaway Drift 11" in small
+          and "Open prediction:" in small, small)
+
+
 # ------------------------------------------------------------------ 2
 
 
@@ -476,6 +520,7 @@ async def test_ask() -> None:
 async def main() -> int:
     test_packet_fields()
     test_snapshot_detail()
+    test_prompt_fits_engine()
     test_speech()
     await test_callback()
     await test_ask()

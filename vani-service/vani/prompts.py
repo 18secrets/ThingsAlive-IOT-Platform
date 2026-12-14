@@ -1580,6 +1580,13 @@ def _snapshot_machine_lines(snapshot: dict | None) -> str:
                 if conf:
                     line += f" (confidence, as the platform states it: {conf})"
                 lines.append(line)
+        # A demo account (the platform's VANI_DEMO_TENANTS) also sends every
+        # scenario's latest score, so "what about its fuel burn?" has an answer
+        # even when nothing is elevated.
+        scores = _score_pairs(m)
+        if scores:
+            lines.append("  Prediction scores (risk out of 100): "
+                         + ", ".join(f"{name} {score}{f' ({sev})' if sev else ''}" for name, score, sev in scores))
         for w in m.get("open_work_orders") or []:
             if isinstance(w, dict) and (w.get("title") or w.get("reference")):
                 title = " ".join(str(w.get("title") or w.get("reference")).split())
@@ -1588,6 +1595,80 @@ def _snapshot_machine_lines(snapshot: dict | None) -> str:
                 lines.append(f"  Open work order: {title}" + (f" — {status}" if status else "")
                              + (f", due {due}" if due else ""))
     return "\n".join(lines)
+
+
+# Deepgram's managed LLM takes at most 25,000 characters of prompt
+# (developers.deepgram.com/docs/configure-voice-agent, agent.think.prompt), and
+# Deepgram is the engine a call lands on when Gemini has no key. A whole demo
+# fleet in the one-line-per-fact form ran to 33,000, which Deepgram refuses at
+# Settings: the caller hears nothing at all. Kept under with room to spare.
+PROMPT_CHAR_LIMIT = 24_000
+
+_ELEVATED = ("medium", "high", "critical")
+
+
+def _pairs_from(rows) -> list[tuple[str, int, str]]:
+    out = []
+    for p in rows or []:
+        if isinstance(p, dict) and p.get("scenario") and isinstance(p.get("risk_score"), (int, float)):
+            sev = str(p.get("severity") or "").strip().lower()
+            out.append((" ".join(str(p["scenario"]).split()), round(p["risk_score"]), sev if sev in _ELEVATED else ""))
+    return out
+
+
+def _score_pairs(m: dict) -> list[tuple[str, int, str]]:
+    """(scenario, score, severity-if-elevated) for every scenario the
+    platform scored on this machine — sent only for a demo account."""
+    return _pairs_from(m.get("prediction_scores"))
+
+
+def _compact_machine_lines(snapshot: dict, max_chars: int) -> str:
+    """The same snapshot, one line per machine, scenarios named once in a
+    legend — for an account too big for the full form under the engine's
+    prompt limit. Machines that still do not fit are counted, not dropped
+    silently, so Vani knows to look them up rather than say they do not exist."""
+    machines = [m for m in snapshot.get("machines") or [] if isinstance(m, dict)]
+    legend: dict[str, str] = {}
+    body = []
+    for m in machines:
+        parts = [f"- {m.get('name') or m.get('machine_id') or 'A machine'}"]
+        state = " ".join(str(m.get("state") or m.get("status") or "").split())
+        if state:
+            parts.append(state)
+        if isinstance(m.get("health_score"), (int, float)):
+            parts.append(f"health {round(m['health_score'])}/100")
+        scored = []
+        for name, score, sev in (_score_pairs(m) or _pairs_from(m.get("open_predictions"))):
+            key = legend.setdefault(name, f"S{len(legend) + 1}")
+            scored.append(f"{key} {score}{f' {sev.upper()}' if sev else ''}")
+        if scored:
+            parts.append(", ".join(scored))
+        jobs = [w for w in m.get("open_work_orders") or [] if isinstance(w, dict)]
+        if jobs:
+            dues = sorted(str(w.get("due_at"))[:10] for w in jobs if w.get("due_at"))
+            parts.append(f"{len(jobs)} open job{'s' if len(jobs) != 1 else ''}"
+                         + (f", earliest due {dues[0]}" if dues else ""))
+        alerts = [a for a in m.get("recent_alerts") or [] if isinstance(a, dict) and a.get("title")]
+        if alerts:
+            a = alerts[0]
+            st = " ".join(str(a.get("status") or a.get("state") or "").split())
+            parts.append(f"latest alert: {a['title']}{f' ({st})' if st else ''}")
+        body.append(" — ".join(parts))
+
+    out = []
+    if legend:
+        out.append("Prediction scenarios, scored as risk out of 100 (a word in capitals marks medium risk or worse): "
+                   + "; ".join(f"{k} = {name}" for name, k in legend.items()) + ".")
+    used = sum(len(x) + 1 for x in out)
+    for i, line in enumerate(body):
+        left = len(body) - i
+        tail = f"- ...and {left} more machine{'s' if left != 1 else ''} not listed here; look any of them up with ask_platform."
+        if used + len(line) + 1 + (len(tail) + 1 if left > 1 else 0) > max_chars:
+            out.append(tail)
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
 
 
 def render_customer_inbound_greeting(account: dict) -> str:
@@ -1626,6 +1707,18 @@ def build_customer_inbound_system_prompt(
     )
     snapshot_lines = _snapshot_machine_lines(snapshot)
     generated_at = str((snapshot or {}).get("generated_at") or "").strip()
+    full = _inbound_prompt(account, generated_at, snapshot_lines, greeting_block, machine_names,
+                           time_a, time_b, sms_capture_enabled, ask_platform)
+    if len(full) <= PROMPT_CHAR_LIMIT or not snapshot_lines:
+        return full
+    room = PROMPT_CHAR_LIMIT - (len(full) - len(snapshot_lines))
+    return _inbound_prompt(account, generated_at, _compact_machine_lines(snapshot, max(room, 0)), greeting_block,
+                           machine_names, time_a, time_b, sms_capture_enabled, ask_platform)
+
+
+def _inbound_prompt(account: dict, generated_at: str, snapshot_lines: str, greeting_block: str,
+                    machine_names: str, time_a: str, time_b: str, sms_capture_enabled: bool,
+                    ask_platform: bool) -> str:
     if snapshot_lines:
         data_block = f"""THE ACCOUNT'S LATEST UPDATE (pushed by the platform{f", generated {generated_at}" if generated_at else ""} — speak its freshness honestly, e.g. "as of that update"; it is the newest information you hold, not a live read):
 {snapshot_lines}"""
