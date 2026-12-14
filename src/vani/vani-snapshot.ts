@@ -27,6 +27,19 @@ export interface SnapshotMachine {
   recent_alerts?: SnapshotAlert[];
   open_work_orders?: SnapshotWorkOrder[];
   open_predictions?: SnapshotPrediction[];
+  /**
+   * Every scenario's latest score, quiet or not — a demo tenant only (`vani-demo.ts`), so
+   * a caller asking about any one scenario gets its number. Vani names each scenario once
+   * and lists the scores compactly, which is what keeps a whole fleet inside its prompt.
+   */
+  prediction_scores?: SnapshotPredictionScore[];
+}
+
+export interface SnapshotPredictionScore {
+  scenario: string;
+  severity: string;
+  risk_score: number;
+  confidence: string;
 }
 
 /** An alert from the last `RECENT_ALERT_DAYS`, and what became of it. */
@@ -265,6 +278,7 @@ export async function snapshotMachines(
       ORDER BY machine_id, CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, slug`,
     [tenantId, predictionsSince, predictionSources, quietPredictions]);
 
+  const scenarioName = (p: { name: string | null; slug: string }) => p.name ?? p.slug.replace(/[-_]+/g, ' ');
   return machines.map((machine) => ({
     ...machine,
     recent_alerts: alerts.filter((a) => a.machine_id === machine.machine_id).map((a) => ({
@@ -277,7 +291,7 @@ export async function snapshotMachines(
     })),
     open_predictions: speakablePredictions(predictions.filter((p) => p.machine_id === machine.machine_id), quietPredictions)
       .map((p) => ({
-        scenario: p.name ?? p.slug.replace(/[-_]+/g, ' '),
+        scenario: scenarioName(p),
         severity: p.severity,
         // Rounded: a score moving by a fraction each shift is not news, and would re-push
         // the whole account every time it did.
@@ -285,6 +299,11 @@ export async function snapshotMachines(
         confidence: p.confidence,
         scored_at: new Date(p.occurred_at).toISOString(),
       })),
+    ...(quietPredictions ? {
+      prediction_scores: predictions.filter((p) => p.machine_id === machine.machine_id).map((p) => ({
+        scenario: scenarioName(p), severity: p.severity, risk_score: Math.round(Number(p.risk_score)), confidence: p.confidence,
+      })),
+    } : {}),
   }));
 }
 

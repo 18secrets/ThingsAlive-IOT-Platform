@@ -187,6 +187,27 @@ describeDb('vani demo tenants: what Vani is told', () => {
       expect(m.open_predictions).toEqual([]);
     });
 
+    it('gets every scenario\'s score, quiet or not, so any one can be asked about', async () => {
+      await quiet('demo-co', 'fuel-burn', 11);
+      await quiet('demo-co', 'oil-pressure', 34);
+      await quiet('demo-co', 'engine-stress', 90, 'none');  // read from nothing: never said
+      await replayed('demo-co', 'EX-01', 'coolant-drift');
+      await linkVani('demo-co', 'demo-01');
+      const [m] = (await pushed(DEMO))[0].body.machines;
+      expect(m.prediction_scores).toEqual([
+        { scenario: 'coolant drift', severity: 'high', risk_score: 80, confidence: 'full' },
+        { scenario: 'fuel burn', severity: 'none', risk_score: 11, confidence: 'full' },
+        { scenario: 'oil pressure', severity: 'none', risk_score: 34, confidence: 'full' },
+      ]);
+    });
+
+    it('sends no score list at all for a tenant the setting does not name', async () => {
+      await quiet('real-co', 'fuel-burn', 40);
+      await linkVani('real-co', 'real-01');
+      const [m] = (await pushed(DEMO))[0].body.machines;
+      expect(m).not.toHaveProperty('prediction_scores');
+    });
+
     it('picks without a database too', () => {
       const rows = [{ severity: 'none', risk_score: 5 }, { severity: 'low', risk_score: 20 }];
       expect(speakablePredictions(rows, true)).toEqual([{ severity: 'low', risk_score: 20 }]);
