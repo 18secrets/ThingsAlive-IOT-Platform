@@ -1423,6 +1423,9 @@ async def _dial_alert(*, trigger_id: str, event_id: str, account: dict, phone: s
     failures (no Twilio config, place error) settle immediately
     with the failed outcome + callback — the platform hears about
     them the same way it hears about completed calls."""
+    # Greet whoever is on the number being dialled, not the account's
+    # first contact (a number can carry its own contact_name).
+    account = machine.registry.seen_from(account, phone)
     rules = machine.rules.load()["rules"]
     retry_cfg = rules.get("retry") or {}
     max_attempts = int(retry_cfg.get("max_attempts") or 1)
