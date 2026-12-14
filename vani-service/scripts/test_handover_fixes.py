@@ -274,6 +274,40 @@ def test_name_per_number() -> None:
         check("7: the primary number is the one named primary", reg.primary_number(stored) == "+919827040023")
 
 
+def test_alert_call_grounding() -> None:
+    print("-- 8: an alert call: no invented action, the account's data, the score it holds --")
+    from vani.prompts import ASK_PLATFORM_RULE, PROMPT_CHAR_LIMIT, build_alert_system_prompt
+
+    ctx = {"alert_title": "Engine coolant above 105 °C",
+           "notes": "Coolant above 105 °C on 6 of the last 10 readings, reaching 111 °C.",
+           "health_card_summary": "Health score 58 of 100: 2 open alerts."}
+    bare = build_alert_system_prompt(_mp(ctx), ask_platform=True)
+    check("8: an alert with no recommended action says so and forbids inventing one",
+          "this alert carries none. Do NOT suggest one of your own" in bare, bare[:200])
+    with_action = build_alert_system_prompt(_mp(dict(ctx, recommended_action="Check the radiator")), ask_platform=True)
+    check("8: an alert with one still gives it verbatim",
+          'in substance verbatim: "Check the radiator"' in with_action and "carries none" not in with_action)
+    check("8: what the call holds is answered from it, and a platform 'don't have it' never overrides it",
+          "never through ask_platform" in ASK_PLATFORM_RULE and "the data above is right" in ASK_PLATFORM_RULE)
+    check("8: with no account update, the prompt has no account block and no marker left in it",
+          "THE REST OF THEIR ACCOUNT" not in bare and "\u0000" not in bare)
+
+    names = ["Excessive Fuel Consumption Rate", "Coolant Thermal Runaway Drift"]
+    snap = {"generated_at": "2026-12-14T09:44:17Z", "machines": [{
+        "machine_id": f"m{i}", "name": f"Rock Body Tipper {3800000 + i}", "state": "No open alerts",
+        "health_score": 70 + i % 20, "health_card_summary": "Health score 70 of 100.",
+        "prediction_scores": [{"scenario": n, "severity": "none", "risk_score": 5 + j, "confidence": "full"}
+                              for j, n in enumerate(names)]} for i in range(84)]}
+    mp = dict(_mp(ctx), account_snapshot=snap)
+    big = build_alert_system_prompt(mp, ask_platform=True)
+    check("8: an alert call carries the whole account, inside the engine's limit",
+          "THE REST OF THEIR ACCOUNT" in big and "Rock Body Tipper 3800083" in big and len(big) <= PROMPT_CHAR_LIMIT,
+          str(len(big)))
+    small = build_alert_system_prompt(dict(_mp(ctx), account_snapshot={"machines": snap["machines"][:2]}), ask_platform=True)
+    check("8: a small account is in its full form, scores and all",
+          "Prediction scores (risk out of 100): Excessive Fuel Consumption Rate 5" in small, small[-400:])
+
+
 # ------------------------------------------------------------------ 2
 
 
@@ -549,6 +583,7 @@ async def main() -> int:
     test_snapshot_detail()
     test_prompt_fits_engine()
     test_name_per_number()
+    test_alert_call_grounding()
     test_speech()
     await test_callback()
     await test_ask()
