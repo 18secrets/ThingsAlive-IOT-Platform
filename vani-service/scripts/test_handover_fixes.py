@@ -166,6 +166,39 @@ def test_packet_fields() -> None:
           "Health score 62 of 100." in lines and "Prediction: Low risk this week." in lines, lines)
 
 
+def test_snapshot_detail() -> None:
+    print("-- 5: the platform's detailed snapshot (VANI_SNAPSHOT_DETAIL) --")
+    from vani.prompts import _snapshot_machine_lines
+
+    # Exactly the shape the platform's vani-snapshot.ts sends with detail on.
+    snap = {"machines": [{
+        "machine_id": "dg-01", "name": "DG-01", "status": "No open alerts", "state": "No open alerts",
+        "health_score": 71, "health_card_summary": "Health score 71 of 100: a prediction showing rising risk.",
+        "recent_alerts": [
+            {"title": "Coolant temperature high", "severity": "critical", "state": "resolved",
+             "fired_at": "2026-12-08T07:05:00.000Z", "resolution": "Radiator cleaned"},
+            {"title": "Low oil pressure", "severity": "high", "state": "open", "fired_at": "2026-12-12T03:00:00.000Z"},
+        ],
+        "open_work_orders": [{"reference": "WO-12", "title": "Replace coolant hose", "status": "in-progress",
+                              "due_at": "2026-12-20T00:00:00.000Z"}],
+        "open_predictions": [{"scenario": "Overheating", "severity": "high", "risk_score": 78,
+                              "confidence": "full", "scored_at": "2026-12-13T06:00:00.000Z"}],
+    }]}
+    lines = _snapshot_machine_lines(snap)
+    check("5: a recent alert's state is spoken (the platform names it `state`)",
+          "Recent alert: Low oil pressure — open" in lines, lines)
+    check("5: a resolved alert says so, with what resolved it",
+          "Recent alert: Coolant temperature high — resolved (resolved with: Radiator cleaned)" in lines, lines)
+    check("5: open predictions are spoken with severity, score and confidence",
+          "Open prediction: Overheating — high risk, 78 out of 100 (confidence, as the platform states it: full)"
+          in lines, lines)
+    check("5: open work orders are spoken with status and due date",
+          "Open work order: Replace coolant hose — in-progress, due 2026-12-20" in lines, lines)
+    check("5: a snapshot without detail renders exactly as before",
+          _snapshot_machine_lines({"machines": [{"name": "DG-02", "state": "No open alerts"}]})
+          == "- DG-02 — No open alerts")
+
+
 # ------------------------------------------------------------------ 2
 
 
@@ -438,6 +471,7 @@ async def test_ask() -> None:
 
 async def main() -> int:
     test_packet_fields()
+    test_snapshot_detail()
     test_speech()
     await test_callback()
     await test_ask()
