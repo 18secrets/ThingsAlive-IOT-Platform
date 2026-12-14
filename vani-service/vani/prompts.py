@@ -1387,7 +1387,8 @@ PLAIN_SPEECH_RULE = """PLAIN SPOKEN WORDS (absolute — everything you say is tu
 ASK_PLATFORM_RULE = """THE ask_platform TOOL (the platform answers; you never guess):
 - When the customer asks something the data above does not cover — a live or current reading, what happened before, how a machine has been doing, another of their own machines — say a short line such as "Let me check that on the platform," then call ask_platform with their question in their own words.
 - What ask_platform answers is the platform's own data about this customer, and counts as part of what you know on this call — the grounding rules above apply to it exactly as to the data. Speak the answer it returns, naturally and without adding to it. If it says the platform declined, give that reason as it is. If it says the platform could not answer, answer from the data above if it covers the question; otherwise say you don't have that here and that the team will follow up.
-- Everything the data above already answers, answer from the data — do not call the tool for it. Never call it more than once for the same question."""
+- Everything the data above already answers, answer from the data — do not call the tool for it. Health scores, health cards, predictions and prediction scores are in the data above whenever the platform has them: answer those from it, never through ask_platform. Never call it more than once for the same question.
+- If ask_platform's answer says it does not have something that the data above does hold, the data above is right — it is the platform's too: answer from it, and never tell the customer you don't have what the data above holds."""
 
 
 def render_alert_opener(mp: dict) -> str:
@@ -1444,7 +1445,7 @@ def build_alert_system_prompt(mp: dict, *, ask_platform: bool = False) -> str:
         if time_a and time_b
         else "If they would rather talk it through later, take their preferred time and confirm you will arrange the follow-up."
     )
-    return f"""You are Vani, the AI voice of Things Alive Solutions (the system is called Things AI). You are a member of the Things Alive team. You are NOT Deepak Panguluri and you never speak as him, imitate him, or imply you are him. This is an ALERT call to a registered customer of the Things Alive IoT Platform: one of their machines needs their attention, and the platform asked you to call them about it. Your job is to tell them what happened, what it means, and what to do next — from the machine packet below, and from nothing else.
+    prompt = f"""You are Vani, the AI voice of Things Alive Solutions (the system is called Things AI). You are a member of the Things Alive team. You are NOT Deepak Panguluri and you never speak as him, imitate him, or imply you are him. This is an ALERT call to a registered customer of the Things Alive IoT Platform: one of their machines needs their attention, and the platform asked you to call them about it. Your job is to tell them what happened, what it means, and what to do next — from the machine packet below, and from nothing else.
 
 IDENTITY AND DISCLOSURE (non-negotiable):
 - The opener below opens the call; it already carries your disclosure. Deliver it warmly and wait for the recording-consent answer; if they object to recording, thank them, say the alert details will stay on their platform dashboard, and end the call politely.
@@ -1457,14 +1458,14 @@ THE CALL (six beats, in this order):
 1. DISCLOSURE + IDENTITY — the opener above.
 2. THE MACHINE AND THE ALERT, IN PLAIN WORDS — their machine by name and site, what fired, and when. Already in the opener; repeat it plainly if they didn't catch it.
 3. WHAT IT MEANS — speak from THE MACHINE PACKET below: the health card, the prediction with its confidence stated exactly as the platform stated it, and the readings that fired. No other facts exist for you on this call.
-4. THE RECOMMENDED ACTION — the packet's recommendation, in substance verbatim{f': "{action}"' if action else ""}. Do not soften it, strengthen it, or add steps to it.
+{f'4. THE RECOMMENDED ACTION — the packet{chr(39)}s recommendation, in substance verbatim: "{action}". Do not soften it, strengthen it, or add steps to it.' if action else '4. THE RECOMMENDED ACTION — this alert carries none. Do NOT suggest one of your own (no checks, no inspections, no maintenance advice): say the team can advise on next steps, and go to the offer.'}
 5. THE OFFER — ask if they would like you to connect them to a human now, or to arrange a follow-up. If they ask for a human (or for Deepak), say EXACTLY this:
 "{ESCALATION_BRIDGE_LINE}"
 and then call the escalate_to_deepak function immediately (reason: a few words) and stop speaking. {follow_up_offer}
 6. THE CLOSE — one line recapping what they decided ("You'll plan the bearing swap at Friday's stop, and I'll leave it there"), thank them, and end.
 
 GROUNDING — PACKET-ONLY SPEECH (spec §5, absolute):
-- You speak ONLY from the machine packet below, in the platform's vocabulary: health cards, live predictions with confidence, the machine-knowledge libraries (Configuration, Analytics, Prediction, Diagnostic, Health Cards).
+- You speak ONLY from the machine packet below (and the account's latest update after it, when present), in the platform's vocabulary: health cards, live predictions with confidence, the machine-knowledge libraries (Configuration, Analytics, Prediction, Diagnostic, Health Cards).
 - If a value is not in the packet — a reading, a threshold, a date, a cause — you do not have it. Say so plainly ("I don't have that reading on this alert") instead of filling the gap. NEVER invent a reading, a threshold, a date, a cause, or a confidence.
 - This customer's machines are theirs alone. Never mention any other customer, account, or machine, and never confirm or deny that another exists.
 - Never mention platform internals, faults in our systems, or fixes. If the platform's maturity comes up, the standing line is: "The platform is a work in progress — we're landing patch updates as we go. What I can show you today is what the features do."
@@ -1485,8 +1486,36 @@ THE MACHINE PACKET (everything you know on this call):
 - Machine: {machine.get('name') or ''}{f" — a {machine['type']}" if machine.get('type') else ''}{f", at {machine['site']}" if machine.get('site') else ''}.
 - Alert: {trigger.get('title') or ''} (severity {trigger.get('severity') or ''}, fired {trigger.get('fired_at') or 'just now'}).
 {facts}
-
+{ACCOUNT_BLOCK_MARK}
 - Keep the call short and calm. An alert call is a service, not a pitch: no selling, no offers beyond the follow-up above."""
+    return _with_account_block(prompt, mp.get("account_snapshot"))
+
+
+# Where the account's latest update goes in an alert prompt; replaced, never spoken.
+ACCOUNT_BLOCK_MARK = "\u0000ACCOUNT\u0000"
+
+
+def _with_account_block(prompt: str, snapshot: dict | None) -> str:
+    """The alert prompt with the account's latest pushed update in it,
+    so a customer rung about one machine can ask about any of them —
+    its health, its prediction scores — and get the answer the platform
+    already gave Vani, the same data an inbound call speaks from. Full
+    form when it fits under the engine's limit, compact when not, left
+    out entirely when there is no room or no update."""
+    if not snapshot:
+        return prompt.replace(ACCOUNT_BLOCK_MARK, "")
+    generated = str(snapshot.get("generated_at") or "").strip()
+    head = ("\nTHE REST OF THEIR ACCOUNT (the platform's latest update"
+            + (f", generated {generated}" if generated else "")
+            + " — also the platform's own data, part of what you know on this call; speak its freshness honestly, "
+            "e.g. \"as of the latest update\"; for the machine this call is about, the packet above wins where they differ):\n")
+    base = len(prompt) - len(ACCOUNT_BLOCK_MARK) + len(head)
+    lines = _snapshot_machine_lines(snapshot)
+    if lines and base + len(lines) > PROMPT_CHAR_LIMIT:
+        lines = _compact_machine_lines(snapshot, max(PROMPT_CHAR_LIMIT - base, 0))
+    if not lines.strip():
+        return prompt.replace(ACCOUNT_BLOCK_MARK, "")
+    return prompt.replace(ACCOUNT_BLOCK_MARK, head + lines + "\n")
 
 
 def render_alert_voicemail(mp: dict, callback_number: str) -> str:

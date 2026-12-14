@@ -1445,6 +1445,9 @@ async def _dial_alert(*, trigger_id: str, event_id: str, account: dict, phone: s
         "machine": machine_d,
         "trigger": trigger_d,
         "context": context_d,
+        # The account's latest pushed update, so the call can answer about
+        # any of their machines, not only the one it rang about.
+        "account_snapshot": machine.snapshots.get(account.get("account_id") or ""),
         # The platform's own id for this alert: ask_platform sends it
         # so an answer on this call is about this alert.
         "event_id": event_id,
