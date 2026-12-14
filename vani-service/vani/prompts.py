@@ -1545,12 +1545,43 @@ def _snapshot_machine_lines(snapshot: dict | None) -> str:
             )
         elif isinstance(pred, str) and pred.strip():
             lines.append(f"  Prediction: {' '.join(pred.split())}")
+        # The platform's detailed snapshot (its D61 Lane C) names an alert's
+        # state `state`, not `status`, and carries a resolution note; reading
+        # only `status` said "Recent alert: X" with no word on whether it was
+        # still open, which a customer hears as "still open".
         for alert in m.get("recent_alerts") or []:
             if isinstance(alert, dict):
                 title = str(alert.get("title") or "").strip()
-                status = str(alert.get("status") or "").strip()
+                status = " ".join(str(alert.get("status") or alert.get("state") or "").split())
+                resolution = " ".join(str(alert.get("resolution") or "").split())
                 if title:
-                    lines.append(f"  Recent alert: {title}" + (f" — {status}" if status else ""))
+                    lines.append(f"  Recent alert: {title}" + (f" — {status}" if status else "")
+                                 + (f" (resolved with: {resolution})" if resolution else ""))
+        # The platform sends every live scenario saying something (medium or
+        # worse) as a list; the singular `prediction` above is the call
+        # packet's shape and the snapshot never had one, so until this was read
+        # an account review said nothing about predictions at all.
+        for p in m.get("open_predictions") or []:
+            if isinstance(p, dict) and p.get("scenario"):
+                scenario = " ".join(str(p["scenario"]).split())
+                severity = str(p.get("severity") or "").strip()
+                score = p.get("risk_score")
+                conf = str(p.get("confidence") or "").strip()
+                line = f"  Open prediction: {scenario}"
+                if severity:
+                    line += f" — {severity} risk"
+                if isinstance(score, (int, float)):
+                    line += f", {round(score)} out of 100"
+                if conf:
+                    line += f" (confidence, as the platform states it: {conf})"
+                lines.append(line)
+        for w in m.get("open_work_orders") or []:
+            if isinstance(w, dict) and (w.get("title") or w.get("reference")):
+                title = " ".join(str(w.get("title") or w.get("reference")).split())
+                status = str(w.get("status") or "").strip()
+                due = str(w.get("due_at") or "")[:10]
+                lines.append(f"  Open work order: {title}" + (f" — {status}" if status else "")
+                             + (f", due {due}" if due else ""))
     return "\n".join(lines)
 
 
