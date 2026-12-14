@@ -8,7 +8,7 @@ import { VaniResponse, VaniTransport } from '../src/vani/vani-client';
 import { vaniDemoTenants, vaniPredictionSources } from '../src/vani/vani-demo';
 import { queueVaniPredictionCalls } from '../src/vani/vani-prediction-queue';
 import { queueVaniCalls } from '../src/vani/vani-queue';
-import { VaniSnapshotPusher } from '../src/vani/vani-snapshot';
+import { speakablePredictions, VaniSnapshotPusher } from '../src/vani/vani-snapshot';
 import { createAppDataSource, createTestDataSource, describeDb } from './db';
 
 /**
@@ -149,6 +149,50 @@ describeDb('vani demo tenants: what Vani is told', () => {
     await withTenantId(app, 'demo-co', (m) => queueVaniCalls(m, 'demo-co', [a]));
     const [row] = await owner.query(`SELECT request FROM vani_call WHERE alert_event_id = $1`, [id]);
     expect(row.request.context.health_card).toContain('a prediction showing rising risk');
+  });
+
+  // A demo fleet spends most days at low risk; a caller asking about predictions should
+  // still hear the machine's top score, said as what it is.
+  describe('a quiet demo machine', () => {
+    const quiet = (tenant: string, slug: string, risk: number, confidence = 'full') => owner.query(
+      `INSERT INTO prediction (tenant_id, source_system, external_id, client_scenario_slug, severity, risk_score, confidence,
+                               window_days, occurred_at, source)
+         VALUES ($1, $2, 'EX-01', $3, 'none', $4, $5, 7, $6, 'replayed')`, [tenant, SRC, slug, risk, confidence, ago(1)]);
+
+    beforeEach(async () => { await owner.query(`DELETE FROM "prediction"`); });
+
+    it('gets its single highest score when nothing is elevated', async () => {
+      await quiet('demo-co', 'fuel-burn', 11);
+      await quiet('demo-co', 'oil-pressure', 34);
+      await quiet('demo-co', 'engine-stress', 90, 'none');  // read from nothing: never said
+      await linkVani('demo-co', 'demo-01');
+      const [m] = (await pushed(DEMO))[0].body.machines;
+      expect(m.open_predictions).toEqual([
+        expect.objectContaining({ scenario: 'oil pressure', severity: 'none', risk_score: 34 }),
+      ]);
+    });
+
+    it('gets only the elevated ones when there are any', async () => {
+      await quiet('demo-co', 'fuel-burn', 40);
+      await replayed('demo-co', 'EX-01', 'coolant-drift');
+      await linkVani('demo-co', 'demo-01');
+      const [m] = (await pushed(DEMO))[0].body.machines;
+      expect(m.open_predictions.map((p: { scenario: string }) => p.scenario)).toEqual(['coolant drift']);
+    });
+
+    it('gets nothing quiet on a tenant the setting does not name', async () => {
+      await quiet('real-co', 'fuel-burn', 40);
+      await linkVani('real-co', 'real-01');
+      const [m] = (await pushed(DEMO))[0].body.machines;
+      expect(m.open_predictions).toEqual([]);
+    });
+
+    it('picks without a database too', () => {
+      const rows = [{ severity: 'none', risk_score: 5 }, { severity: 'low', risk_score: 20 }];
+      expect(speakablePredictions(rows, true)).toEqual([{ severity: 'low', risk_score: 20 }]);
+      expect(speakablePredictions(rows, false)).toEqual(rows);
+      expect(speakablePredictions([], true)).toEqual([]);
+    });
   });
 
   it('still never rings a phone about a replay, on a demo tenant', async () => {

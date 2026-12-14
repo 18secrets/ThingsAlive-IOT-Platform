@@ -6,7 +6,7 @@ import { healthIn, healthKey } from '../machine-health/machine-health';
 import { runTenantSpanning } from '../scope/tenant-session';
 import { VaniBreaker } from './vani-breaker';
 import { VaniTransport } from './vani-client';
-import { vaniPredictionSources } from './vani-demo';
+import { vaniDemoTenants, vaniPredictionSources } from './vani-demo';
 import { VaniAccountLink } from './vani.entities';
 import { PredictionSource } from '../prediction/entities/prediction.entity';
 
@@ -126,7 +126,7 @@ export class VaniSnapshotPusher {
       const link = (await repo.findOneBy({ tenantId }))!;
 
       const machines = await snapshotMachines(m, tenantId, snapshotDetailOn(this.env), now,
-        vaniPredictionSources(tenantId, this.env));
+        vaniPredictionSources(tenantId, this.env), vaniDemoTenants(this.env).has(tenantId));
       const hash = createHash('sha256').update(JSON.stringify(machines)).digest('hex');
       if (hash === link.snapshotHash) return 'unchanged';
       if (hash === link.snapshotRefusedHash) return 'unchanged';
@@ -178,6 +178,7 @@ export class VaniSnapshotPusher {
 export async function snapshotMachines(
   m: EntityManager, tenantId: string, detail = false, now = new Date(),
   predictionSources: PredictionSource[] = ['live'],
+  quietPredictions = false,
 ): Promise<SnapshotMachine[]> {
   const rows: { machine_id: string; spoken_name: string; source_system: string; external_id: string;
     open: number; worst: string | null }[] = await m.query(
@@ -260,9 +261,9 @@ export async function snapshotMachines(
                             AND p."external_id" = l."external_id"
         WHERE l."tenant_id" = $1 AND p."source" = ANY($3::text[]) AND p."occurred_at" >= $2
         ORDER BY l."machine_id", p."client_scenario_slug", p."occurred_at" DESC) latest
-      WHERE severity IN ('medium', 'high', 'critical') AND confidence <> 'none'
+      WHERE ($4 OR severity IN ('medium', 'high', 'critical')) AND confidence <> 'none'
       ORDER BY machine_id, CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, slug`,
-    [tenantId, predictionsSince, predictionSources]);
+    [tenantId, predictionsSince, predictionSources, quietPredictions]);
 
   return machines.map((machine) => ({
     ...machine,
@@ -274,14 +275,33 @@ export async function snapshotMachines(
       reference: j.reference, title: j.title, status: j.status,
       ...(j.due_at ? { due_at: new Date(j.due_at).toISOString() } : {}),
     })),
-    open_predictions: predictions.filter((p) => p.machine_id === machine.machine_id).map((p) => ({
-      scenario: p.name ?? p.slug.replace(/[-_]+/g, ' '),
-      severity: p.severity,
-      // Rounded: a score moving by a fraction each shift is not news, and would re-push
-      // the whole account every time it did.
-      risk_score: Math.round(Number(p.risk_score)),
-      confidence: p.confidence,
-      scored_at: new Date(p.occurred_at).toISOString(),
-    })),
+    open_predictions: speakablePredictions(predictions.filter((p) => p.machine_id === machine.machine_id), quietPredictions)
+      .map((p) => ({
+        scenario: p.name ?? p.slug.replace(/[-_]+/g, ' '),
+        severity: p.severity,
+        // Rounded: a score moving by a fraction each shift is not news, and would re-push
+        // the whole account every time it did.
+        risk_score: Math.round(Number(p.risk_score)),
+        confidence: p.confidence,
+        scored_at: new Date(p.occurred_at).toISOString(),
+      })),
   }));
+}
+
+const ELEVATED = new Set(['medium', 'high', 'critical']);
+
+/**
+ * One machine's predictions as Vani gets them. Normally only what is saying something
+ * (the query already dropped the rest). With `quiet` — a demo tenant — the elevated ones,
+ * or when there are none, the single highest score: a demo fleet spends most days at low
+ * risk, and "nothing to report" on every machine left a caller asking about predictions
+ * with no answer. One, not all: five quiet scenarios on 84 machines would bury the
+ * account review in lines that each say nothing.
+ */
+export function speakablePredictions<T extends { severity: string; risk_score: number }>(rows: T[], quiet: boolean): T[] {
+  if (!quiet) return rows;
+  const elevated = rows.filter((r) => ELEVATED.has(r.severity));
+  if (elevated.length) return elevated;
+  const top = [...rows].sort((a, b) => Number(b.risk_score) - Number(a.risk_score))[0];
+  return top ? [top] : [];
 }
