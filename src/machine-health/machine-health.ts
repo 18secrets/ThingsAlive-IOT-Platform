@@ -2,6 +2,7 @@ import { EntityManager } from 'typeorm';
 import { Severity } from '../common/severity';
 import { LinkState } from '../device-health/services/link-health';
 import { onboardedMachines } from '../onboarding/mapped-devices';
+import { PredictionSource } from '../prediction/entities/prediction.entity';
 import { Confidence } from '../prediction/services/tier1';
 import { fleetForecastIn } from '../service/services/service-forecast.service';
 import { HealthInput, HealthScore, scoreHealth } from './health-score';
@@ -20,9 +21,13 @@ const key = (k: MachineKey) => `${k.sourceSystem}\u0000${k.externalId}`;
  *
  * One query per input across all the machines asked about, not one per machine: the
  * snapshot scores an account's whole linked fleet on every pass.
+ *
+ * `predictionSources` is `live` for every caller but Vani on a demo tenant
+ * (`src/vani/vani-demo.ts`), whose predictions are all replayed by construction.
  */
 export async function healthIn(
   m: EntityManager, tenantId: string, machines: MachineKey[], now = new Date(),
+  predictionSources: PredictionSource[] = ['live'],
 ): Promise<Map<string, HealthScore>> {
   const out = new Map<string, HealthScore>();
   if (!machines.length) return out;
@@ -49,9 +54,9 @@ export async function healthIn(
     `SELECT DISTINCT ON ("source_system", "external_id", "client_scenario_slug")
             "source_system", "external_id", "client_scenario_slug" AS slug, "risk_score", "confidence"
        FROM "prediction"
-      WHERE "tenant_id" = $1 AND "external_id" = ANY($2::text[]) AND "source" = 'live' AND "occurred_at" >= $3
+      WHERE "tenant_id" = $1 AND "external_id" = ANY($2::text[]) AND "source" = ANY($4::text[]) AND "occurred_at" >= $3
       ORDER BY "source_system", "external_id", "client_scenario_slug", "occurred_at" DESC`,
-    [tenantId, externalIds, new Date(now.getTime() - HEALTH_PREDICTION_DAYS * 86_400_000)]);
+    [tenantId, externalIds, new Date(now.getTime() - HEALTH_PREDICTION_DAYS * 86_400_000), predictionSources]);
 
   // Service status from the same forecast the service screen shows, narrowed to these machines.
   const forecast = await fleetForecastIn(m, tenantId, externalIds, now);

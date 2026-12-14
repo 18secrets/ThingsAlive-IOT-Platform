@@ -6,7 +6,9 @@ import { healthIn, healthKey } from '../machine-health/machine-health';
 import { runTenantSpanning } from '../scope/tenant-session';
 import { VaniBreaker } from './vani-breaker';
 import { VaniTransport } from './vani-client';
+import { vaniPredictionSources } from './vani-demo';
 import { VaniAccountLink } from './vani.entities';
+import { PredictionSource } from '../prediction/entities/prediction.entity';
 
 /** After a failed push (not a refusal), wait this long before trying the same picture again. */
 export const SNAPSHOT_RETRY_MS = 5 * 60 * 1000;
@@ -123,7 +125,8 @@ export class VaniSnapshotPusher {
       const repo = m.getRepository(VaniAccountLink);
       const link = (await repo.findOneBy({ tenantId }))!;
 
-      const machines = await snapshotMachines(m, tenantId, snapshotDetailOn(this.env), now);
+      const machines = await snapshotMachines(m, tenantId, snapshotDetailOn(this.env), now,
+        vaniPredictionSources(tenantId, this.env));
       const hash = createHash('sha256').update(JSON.stringify(machines)).digest('hex');
       if (hash === link.snapshotHash) return 'unchanged';
       if (hash === link.snapshotRefusedHash) return 'unchanged';
@@ -174,6 +177,7 @@ export class VaniSnapshotPusher {
  */
 export async function snapshotMachines(
   m: EntityManager, tenantId: string, detail = false, now = new Date(),
+  predictionSources: PredictionSource[] = ['live'],
 ): Promise<SnapshotMachine[]> {
   const rows: { machine_id: string; spoken_name: string; source_system: string; external_id: string;
     open: number; worst: string | null }[] = await m.query(
@@ -192,7 +196,7 @@ export async function snapshotMachines(
     [tenantId],
   );
   const health = await healthIn(m, tenantId,
-    rows.map((r) => ({ sourceSystem: r.source_system, externalId: r.external_id })), now);
+    rows.map((r) => ({ sourceSystem: r.source_system, externalId: r.external_id })), now, predictionSources);
   const machines: SnapshotMachine[] = rows.map((r) => {
     const status = r.open === 0
       ? 'No open alerts'
@@ -241,7 +245,8 @@ export async function snapshotMachines(
     [tenantId]);
   const predictionsSince = new Date(now.getTime() - OPEN_PREDICTION_DAYS * 86_400_000);
   // The latest live score of each scenario, kept when it says something: medium or
-  // worse, from at least part of the machine. A replay is history, not the machine now.
+  // worse, from at least part of the machine. A replay is history, not the machine now —
+  // except on a demo tenant (`vani-demo.ts`), where a replay is all there is.
   const predictions: { machine_id: string; slug: string; name: string | null; severity: string; risk_score: number;
     confidence: string; occurred_at: Date }[] = await m.query(
     `SELECT machine_id, slug, name, severity, risk_score, confidence, occurred_at FROM (
@@ -253,11 +258,11 @@ export async function snapshotMachines(
          FROM "vani_machine_link" l
          JOIN "prediction" p ON p."tenant_id" = l."tenant_id" AND p."source_system" = l."source_system"
                             AND p."external_id" = l."external_id"
-        WHERE l."tenant_id" = $1 AND p."source" = 'live' AND p."occurred_at" >= $2
+        WHERE l."tenant_id" = $1 AND p."source" = ANY($3::text[]) AND p."occurred_at" >= $2
         ORDER BY l."machine_id", p."client_scenario_slug", p."occurred_at" DESC) latest
       WHERE severity IN ('medium', 'high', 'critical') AND confidence <> 'none'
       ORDER BY machine_id, CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, slug`,
-    [tenantId, predictionsSince]);
+    [tenantId, predictionsSince, predictionSources]);
 
   return machines.map((machine) => ({
     ...machine,

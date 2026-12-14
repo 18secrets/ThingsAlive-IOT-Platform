@@ -5,6 +5,7 @@ import { vaniSeverity } from './vani-severity';
 import { healthCardSentence } from '../machine-health/health-score';
 import { healthIn, healthKey } from '../machine-health/machine-health';
 import { speakableSummary } from './vani-speech';
+import { vaniPredictionSources } from './vani-demo';
 
 const logger = new Logger('VaniQueue');
 
@@ -114,7 +115,7 @@ async function healthCardFor(m: EntityManager, tenantId: string, alert: AlertEve
   await m.query('SAVEPOINT vani_health');
   try {
     const ref = { sourceSystem: alert.sourceSystem, externalId: alert.externalId };
-    const health = (await healthIn(m, tenantId, [ref])).get(healthKey(ref));
+    const health = (await healthIn(m, tenantId, [ref], new Date(), vaniPredictionSources(tenantId))).get(healthKey(ref));
     await m.query('RELEASE SAVEPOINT vani_health');
     return health ? healthCardSentence(health) : null;
   } catch (err) {
