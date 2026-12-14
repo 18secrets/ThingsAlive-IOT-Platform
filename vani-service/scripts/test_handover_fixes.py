@@ -194,6 +194,10 @@ def test_snapshot_detail() -> None:
           in lines, lines)
     check("5: open work orders are spoken with status and due date",
           "Open work order: Replace coolant hose — in-progress, due 2026-12-20" in lines, lines)
+    quiet = _snapshot_machine_lines({"machines": [{"name": "Pump 7", "state": "No open alerts", "open_predictions": [
+        {"scenario": "coolant drift", "severity": "none", "risk_score": 11, "confidence": "full"}]}]})
+    check("5: a quiet prediction (demo account) is said as no elevated risk, never 'none risk'",
+          "Open prediction: coolant drift — no elevated risk, 11 out of 100" in quiet and "none risk" not in quiet, quiet)
     check("5: a snapshot without detail renders exactly as before",
           _snapshot_machine_lines({"machines": [{"name": "DG-02", "state": "No open alerts"}]})
           == "- DG-02 — No open alerts")

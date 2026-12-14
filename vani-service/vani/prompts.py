@@ -1568,7 +1568,12 @@ def _snapshot_machine_lines(snapshot: dict | None) -> str:
                 score = p.get("risk_score")
                 conf = str(p.get("confidence") or "").strip()
                 line = f"  Open prediction: {scenario}"
-                if severity:
+                # A demo account sends each machine's top score even when it is
+                # quiet, at the platform's severity "none" (or "low"); "none risk"
+                # read aloud sounds like a fault in the system, not good news.
+                if severity.lower() in ("none", "low"):
+                    line += " — no elevated risk"
+                elif severity:
                     line += f" — {severity} risk"
                 if isinstance(score, (int, float)):
                     line += f", {round(score)} out of 100"
