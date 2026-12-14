@@ -247,6 +247,33 @@ def test_prompt_fits_engine() -> None:
           and "Open prediction:" in small, small)
 
 
+def test_name_per_number() -> None:
+    print("-- 7: a registered number can carry its own contact name --")
+    import tempfile
+    from pathlib import Path as _P
+    from vani.machine_lane import CustomerRegistry
+    from vani.prompts import render_customer_inbound_greeting
+
+    with tempfile.TemporaryDirectory() as d:
+        reg = CustomerRegistry(_P(d))
+        reg.create({"account_id": "usa-test-01", "account_name": "USA Test Client", "contact_name": "Deepak Panguluri",
+                    "registered_numbers": [{"number": "+12012031340"},
+                                           {"number": "+91 98270 40023", "primary": True, "contact_name": "Tapas Mohanty"}]})
+        tapas = reg.lookup_by_phone("+919827040023")
+        deepak = reg.lookup_by_phone("+12012031340")
+        check("7: a call from a number with its own name is greeted by that name",
+              tapas is not None and render_customer_inbound_greeting(tapas).startswith("Hi Tapas,"),
+              render_customer_inbound_greeting(tapas or {}))
+        check("7: a number without one keeps the account's contact name",
+              deepak is not None and render_customer_inbound_greeting(deepak).startswith("Hi Deepak,"))
+        stored = reg.get("usa-test-01")
+        check("7: the stored account is unchanged by a lookup", stored["contact_name"] == "Deepak Panguluri")
+        check("7: a call placed to a number names whoever is on it",
+              CustomerRegistry.seen_from(stored, "+919827040023")["contact_name"] == "Tapas Mohanty"
+              and CustomerRegistry.seen_from(stored, "+12012031340")["contact_name"] == "Deepak Panguluri")
+        check("7: the primary number is the one named primary", reg.primary_number(stored) == "+919827040023")
+
+
 # ------------------------------------------------------------------ 2
 
 
@@ -521,6 +548,7 @@ async def main() -> int:
     test_packet_fields()
     test_snapshot_detail()
     test_prompt_fits_engine()
+    test_name_per_number()
     test_speech()
     await test_callback()
     await test_ask()

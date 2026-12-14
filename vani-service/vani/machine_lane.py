@@ -137,10 +137,14 @@ def validate_account(raw: dict, *, existing_ids: set[str] | None = None,
     numbers: list[dict] = []
     seen: set[str] = set()
     for entry in numbers_raw:
+        name = ""
         if isinstance(entry, str):
             number, primary = entry, False
         elif isinstance(entry, dict):
             number, primary = entry.get("number"), bool(entry.get("primary"))
+            # Who answers on this number, when it is not the account's
+            # contact: one account, several people, each greeted by name.
+            name = str(entry.get("contact_name") or "").strip()
         else:
             raise RegistryError("each registered number must be a string or {number, primary}")
         normalized = normalize_phone(str(number or ""))
@@ -154,7 +158,7 @@ def validate_account(raw: dict, *, existing_ids: set[str] | None = None,
             raise RegistryError(
                 f"registered number {normalized} already belongs to account {owner!r}"
             )
-        numbers.append({"number": normalized, "primary": primary})
+        numbers.append({"number": normalized, "primary": primary, **({"contact_name": name} if name else {})})
     if not any(n["primary"] for n in numbers):
         numbers[0]["primary"] = True
 
@@ -299,7 +303,7 @@ class CustomerRegistry:
     def lookup_by_phone(self, phone: str) -> dict | None:
         """The inbound identity resolution: a registered number
         resolves to its account (a copy — callers must not mutate
-        the store)."""
+        the store), as seen from that number."""
         key = normalize_phone(phone or "")
         if not key:
             return None
@@ -307,8 +311,20 @@ class CustomerRegistry:
             for a in self._accounts:
                 for n in a.get("registered_numbers") or []:
                     if n.get("number") == key:
-                        return json.loads(json.dumps(a))
+                        return self.seen_from(json.loads(json.dumps(a)), key)
             return None
+
+    @staticmethod
+    def seen_from(account: dict, phone: str) -> dict:
+        """The account with the contact name of whoever is on this
+        number, when the number names one: the greeting and the prompt
+        say the account's contact_name, and on a shared account that
+        greeted every caller as the first person registered."""
+        key = normalize_phone(phone or "")
+        for n in account.get("registered_numbers") or []:
+            if key and n.get("number") == key and n.get("contact_name"):
+                return {**account, "contact_name": n["contact_name"]}
+        return account
 
     @staticmethod
     def primary_number(account: dict) -> str:
