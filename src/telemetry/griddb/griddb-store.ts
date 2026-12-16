@@ -16,6 +16,7 @@ interface GsContainer {
   setAutoCommit(on: boolean): void;
   multiPut(rows: unknown[][]): Promise<unknown>;
   query(tql: string): { fetch(): Promise<{ hasNext(): boolean; next(): unknown[] }> };
+  remove(key: unknown): Promise<boolean>;
   commit(): Promise<void>;
   abort(): Promise<void>;
 }
@@ -75,14 +76,30 @@ export function gridDbConfigFromEnv(env: NodeJS.ProcessEnv = process.env): GridD
   return { host, port: Number(env.GRIDDB_PORT ?? 10001), clusterName, username, password };
 }
 
+const DAY_MS = 86_400_000;
+
 /**
- * `tr_<tenant>_<imei>_<signal>_<yyyy_mm>`. GridDB container names allow letters, digits
- * and underscore, so anything else is refused rather than replaced: two series that
- * sanitise to one name would silently share a container, and nothing would ever notice.
+ * A series stored a reading a second (D66). The suffix is the whole rule, so the writer,
+ * the readers and the trim can never disagree about which layout a series has.
+ */
+export const RAW_SECONDS_SUFFIX = '_1s';
+export const isDailySeries = (signal: string): boolean => signal.endsWith(RAW_SECONDS_SUFFIX);
+
+/** Midnight UTC at or before `t`. */
+export const utcDay = (t: Date): Date => new Date(Math.floor(t.getTime() / DAY_MS) * DAY_MS);
+
+/**
+ * `tr_<tenant>_<imei>_<signal>_<yyyy_mm>`, or `..._<yyyy_mm_dd>` for a per-second series
+ * (D66). GridDB removes rows one call at a time, so strict retention is only affordable
+ * where it can drop a whole container: a day of a per-second series is 86,400 rows, a day
+ * of a minute series 1,440. GridDB container names allow letters, digits and underscore,
+ * so anything else is refused rather than replaced: two series that sanitise to one name
+ * would silently share a container, and nothing would ever notice.
  */
 export function containerName(r: Pick<MirrorReading, 'tenantId' | 'imei' | 'signal' | 'sourceTimestamp'>): string {
   const t = r.sourceTimestamp;
-  const month = `${t.getUTCFullYear()}_${String(t.getUTCMonth() + 1).padStart(2, '0')}`;
+  const month = `${t.getUTCFullYear()}_${String(t.getUTCMonth() + 1).padStart(2, '0')}`
+    + (isDailySeries(r.signal) ? `_${String(t.getUTCDate()).padStart(2, '0')}` : '');
   const parts = [r.tenantId, r.imei, r.signal];
   for (const p of parts) {
     if (!/^[A-Za-z0-9_-]+$/.test(p)) throw new Error(`"${p}" cannot be part of a GridDB container name`);
@@ -91,6 +108,28 @@ export function containerName(r: Pick<MirrorReading, 'tenantId' | 'imei' | 'sign
   // maps to a doubled underscore, which no part contains, so the name still round-trips.
   return ['tr', ...parts.map((p) => p.replace(/-/g, '__')), month].join('_');
 }
+
+/**
+ * The containers that hold one month of a series, oldest first, each with the instant it
+ * starts: the month's one container, or one per day of it for a per-second series. With a
+ * window, only the days that overlap `[from, to]`.
+ */
+export function monthContainers(key: SeriesKey, month: Date, from?: Date, to?: Date): { name: string; start: Date }[] {
+  if (!isDailySeries(key.signal)) return [{ name: containerName({ ...key, sourceTimestamp: month }), start: month }];
+  const end = Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1);
+  const out: { name: string; start: Date }[] = [];
+  for (let t = month.getTime(); t < end; t += DAY_MS) {
+    if ((to && t > to.getTime()) || (from && t + DAY_MS <= from.getTime())) continue;
+    out.push({ name: containerName({ ...key, sourceTimestamp: new Date(t) }), start: new Date(t) });
+  }
+  return out;
+}
+
+/**
+ * Where a trim to `before` may cut a series: anywhere in a month container, only at a day's
+ * start in a per-second one, since its rows leave with their day's container.
+ */
+export const trimEdge = (signal: string, before: Date): Date => (isDailySeries(signal) ? utcDay(before) : before);
 
 /** One stored reading, as a series' container holds it. */
 export interface SeriesRow {
@@ -138,8 +177,16 @@ export interface BackfillStore extends TelemetryWriteStore {
  * the proof, holding the month's container locks.
  */
 export interface ExpiryStore extends BackfillStore, SeriesBackend {
-  /** Removes that month's container of the series; nothing when there is none. */
+  /** Removes that month's container(s) of the series; nothing when there is none. */
   drop(key: SeriesKey, month: Date): Promise<void>;
+  /**
+   * Removes the month's readings with `at < before` and returns how many it removed. For a
+   * per-second series `before` must be a day's start (`trimEdge`), and whole days' containers
+   * go. Only `GriddbExpiryService.trim` calls this, after `griddb_trim_month` accepted the
+   * archive, holding the containers' locks. Optional, as `drop` is to the read store: a
+   * stand-in without it cannot trim, and the trim refuses rather than half-does it.
+   */
+  trim?(key: SeriesKey, month: Date, before: Date): Promise<number>;
 }
 
 export class GridDbTelemetryStore implements ExpiryStore {
@@ -198,14 +245,18 @@ export class GridDbTelemetryStore implements ExpiryStore {
   async window(key: SeriesKey, month: Date, from: Date, to: Date): Promise<SeriesRow[]> {
     return this.select(key, month,
       `select * where source_timestamp >= TO_TIMESTAMP_MS(${from.getTime()})`
-      + ` and source_timestamp <= TO_TIMESTAMP_MS(${to.getTime()}) order by source_timestamp asc`);
+      + ` and source_timestamp <= TO_TIMESTAMP_MS(${to.getTime()}) order by source_timestamp asc`, from, to);
   }
 
   async newest(key: SeriesKey, month: Date, notBefore: Date, notAfter: Date): Promise<SeriesRow | null> {
-    const [row] = await this.select(key, month,
-      `select * where source_timestamp >= TO_TIMESTAMP_MS(${notBefore.getTime()})`
-      + ` and source_timestamp <= TO_TIMESTAMP_MS(${notAfter.getTime()}) order by source_timestamp desc limit 1`);
-    return row ?? null;
+    const tql = `select * where source_timestamp >= TO_TIMESTAMP_MS(${notBefore.getTime()})`
+      + ` and source_timestamp <= TO_TIMESTAMP_MS(${notAfter.getTime()}) order by source_timestamp desc limit 1`;
+    // Newest day first: the first day that has one has the newest.
+    for (const c of monthContainers(key, month, notBefore, notAfter).reverse()) {
+      const [row] = await this.selectIn(c.name, tql);
+      if (row) return row;
+    }
+    return null;
   }
 
   async arrivals(key: SeriesKey, month: Date, after: Date, upTo: Date): Promise<SeriesRow[]> {
@@ -215,8 +266,16 @@ export class GridDbTelemetryStore implements ExpiryStore {
   }
 
   async count(key: SeriesKey, month: Date, before: Date): Promise<number> {
+    let total = 0;
+    for (const { name } of monthContainers(key, month, undefined, new Date(before.getTime() - 1))) {
+      total += await this.countIn(name, before);
+    }
+    return total;
+  }
+
+  private async countIn(name: string, before: Date): Promise<number> {
     const { gs, store } = await this.open();
-    const c = await store.getContainer(containerName({ ...key, sourceTimestamp: month }));
+    const c = await store.getContainer(name);
     if (!c) return 0;
     const rs = await c.query(`select count(*) where source_timestamp < TO_TIMESTAMP_MS(${before.getTime()})`).fetch();
     // An aggregate comes back as an object answering get(type), not as a row array
@@ -227,15 +286,61 @@ export class GridDbTelemetryStore implements ExpiryStore {
 
   async drop(key: SeriesKey, month: Date): Promise<void> {
     const { store } = await this.open();
-    const name = containerName({ ...key, sourceTimestamp: month });
-    if (await store.getContainer(name)) await store.dropContainer(name);
+    for (const { name } of monthContainers(key, month)) {
+      if (await store.getContainer(name)) await store.dropContainer(name);
+    }
   }
 
-  private async select(key: SeriesKey, month: Date, tql: string): Promise<SeriesRow[]> {
+  async trim(key: SeriesKey, month: Date, before: Date): Promise<number> {
+    const { store } = await this.open();
+    if (isDailySeries(key.signal) && utcDay(before).getTime() !== before.getTime()) {
+      throw new Error(`a per-second series is trimmed at a day's start, not at ${before.toISOString()}`);
+    }
+    const nextMonth = Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1);
+    let removed = 0;
+    for (const c of monthContainers(key, month, undefined, new Date(before.getTime() - 1))) {
+      const end = isDailySeries(key.signal) ? c.start.getTime() + DAY_MS : nextMonth;
+      const held = await this.countIn(c.name, before);
+      if (!held) continue;
+      // A container wholly before the edge goes in one call; only a month container the
+      // edge falls inside is trimmed row by row (a day of a minute series: 1,440 calls).
+      if (end <= before.getTime()) {
+        await store.dropContainer(c.name);
+        removed += held;
+        continue;
+      }
+      const con = await store.getContainer(c.name);
+      if (!con) continue;
+      const rows = await this.selectIn(c.name,
+        `select * where source_timestamp < TO_TIMESTAMP_MS(${before.getTime()}) order by source_timestamp asc`);
+      con.setAutoCommit(false);
+      try {
+        for (const r of rows) await con.remove(r.at);
+        await con.commit();
+      } catch (err) {
+        await con.abort().catch(() => undefined);
+        throw err;
+      }
+      // Counted again, not taken from remove(): griddb-node-api 0.8.6 answers false for a
+      // row it did remove (checked against GridDB 5.6), so its answer proves nothing.
+      const left = await this.countIn(c.name, before);
+      if (left) throw new Error(`${c.name}: ${left} reading(s) before ${before.toISOString()} still there after the trim`);
+      removed += held;
+    }
+    return removed;
+  }
+
+  private async select(key: SeriesKey, month: Date, tql: string, from?: Date, to?: Date): Promise<SeriesRow[]> {
+    const rows: SeriesRow[] = [];
+    for (const { name } of monthContainers(key, month, from, to)) rows.push(...await this.selectIn(name, tql));
+    return rows;
+  }
+
+  private async selectIn(name: string, tql: string): Promise<SeriesRow[]> {
     const { store } = await this.open();
     // Only numbers reach the TQL above, and the name is built by containerName, which
     // refuses anything outside [A-Za-z0-9_-]: there is nothing a caller can inject.
-    const c = await store.getContainer(containerName({ ...key, sourceTimestamp: month }));
+    const c = await store.getContainer(name);
     if (!c) return [];
     const rs = await c.query(tql).fetch();
     const rows: SeriesRow[] = [];

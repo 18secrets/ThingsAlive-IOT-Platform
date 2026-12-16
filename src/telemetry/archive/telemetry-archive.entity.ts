@@ -41,4 +41,11 @@ export class TelemetryArchive {
   /** Which store the rows were read from (D65): one store's archive never proves the other's drop. */
   @Column({ type: 'text', default: 'postgres' })
   store: 'postgres' | 'griddb';
+
+  /**
+   * Set on a trim's archive (D66): the month's readings before this instant, not the whole
+   * month. Each kind proves only its own removal; see `1767600000000-GriddbDayTrim.ts`.
+   */
+  @Column({ name: 'trimmed_before', type: 'timestamptz', nullable: true })
+  trimmedBefore?: Date | null;
 }

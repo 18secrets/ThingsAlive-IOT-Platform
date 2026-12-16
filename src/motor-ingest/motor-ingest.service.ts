@@ -71,8 +71,28 @@ const MINUTE_SIGNALS: readonly { signal: string; unit: string | null; expr: stri
   { signal: 'air_gap_score', unit: 'dimensionless', expr: `avg("air_gap_score") FILTER (WHERE ${SPEC_RUNNING})` },
 ];
 
+/**
+ * The per-second readings kept as they came (D66), for predictive maintenance: a baseline
+ * of a bearing's vibration or a winding's temperature is read from the seconds, not from a
+ * minute's mean. Four, not all twelve: what wear, overload and overheating are judged by,
+ * at ~1.6 GB per motor for 90 days. The `_1s` names keep them out of every read that lists
+ * all of a device's signals (alerts, scoring, latest values), which were built for minutes.
+ */
+export const RAW_SECOND_SIGNALS: readonly { signal: string; unit: string; column: string }[] = [
+  { signal: 'vibration_velocity_1s', unit: 'mm/s', column: 'vibration_mm_s' },
+  { signal: 'motor_current_1s', unit: 'A', column: 'current_a' },
+  { signal: 'supply_voltage_1s', unit: 'V', column: 'voltage_v' },
+  { signal: 'motor_temperature_1s', unit: 'degC', column: 'temperature_c' },
+];
+
+/** Off unless MOTOR_RAW_SECONDS=on: each environment chooses when to start spending the disk. */
+export const rawSecondsOn = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  `${env.MOTOR_RAW_SECONDS ?? ''}`.trim().toLowerCase() === 'on';
+
 export interface PassSummary {
   readings: number;
+  /** Per-second readings stored as they came (D66), when MOTOR_RAW_SECONDS is on. */
+  rawSeconds?: number;
   devices: number;
   uploads: number;
   /** Alerts the live pass raised (threshold rules judged as readings landed). */
@@ -164,18 +184,24 @@ export class MotorIngestService {
                 "time_basis" = 'approximate'
            FROM booted b JOIN anchor a ON a."device_id" = b."device_id" AND a."boot" = b."boot"
           WHERE r."device_id" = b."device_id" AND r."seq" = b."seq" AND r."reading_at" IS NULL
-        RETURNING r."device_id", r."reading_at"`,
+        RETURNING r."device_id", r."seq"::text AS "seq", r."reading_at"`,
         [maxReadings],
       );
       // TypeORM's postgres driver returns [rows, affected] for an UPDATE ... RETURNING.
-      const placed = (Array.isArray(result) && Array.isArray(result[0]) ? result[0] : result) as { device_id: string; reading_at: Date }[];
+      const placed = (Array.isArray(result) && Array.isArray(result[0]) ? result[0] : result) as { device_id: string; seq: string; reading_at: Date }[];
 
       const byDevice = new Map<string, Date[]>();
+      const seqsByDevice = new Map<string, string[]>();
       for (const p of placed) {
         const list = byDevice.get(p.device_id) ?? [];
         list.push(new Date(p.reading_at));
         byDevice.set(p.device_id, list);
+        const seqs = seqsByDevice.get(p.device_id) ?? [];
+        seqs.push(p.seq);
+        seqsByDevice.set(p.device_id, seqs);
       }
+      const raw = rawSecondsOn();
+      let rawSeconds = 0;
       for (const [deviceId, readingAts] of byDevice) {
         const owner = await this.owner(m, deviceId);
         if (!owner) {
@@ -183,6 +209,7 @@ export class MotorIngestService {
           continue;
         }
         await this.writeMinutes(m, deviceId, readingAts, now, owner);
+        if (raw) rawSeconds += await this.writeRawSeconds(m, deviceId, seqsByDevice.get(deviceId)!, owner);
         if (owner.equipmentExternalId) {
           const times = readingAts.map((t) => t.getTime());
           touched.set(deviceId, {
@@ -196,7 +223,7 @@ export class MotorIngestService {
       if (placed.length || uploads) {
         this.logger.log(`Placed ${placed.length} reading(s) from ${byDevice.size} logger(s); ${uploads} upload(s) checked.`);
       }
-      return { readings: placed.length, devices: byDevice.size, uploads };
+      return { readings: placed.length, devices: byDevice.size, uploads, ...(raw ? { rawSeconds } : {}) };
     });
     // After the commit, so the minutes just written are what the rules read.
     const alerts = await this.liveAlerts([...touched.values()], now);
@@ -426,6 +453,38 @@ export class MotorIngestService {
     }
     if (readings.length) await store.upsertMinutes(m, readings);
     await this.writeStartsLastHour(m, deviceId, minutes, now, owner);
+  }
+
+  /**
+   * The readings this pass placed, second by second, into GridDB (D66): one write per
+   * logger per pass, so one call per sensor carries its ~30 seconds rather than one call
+   * each. A reading a second written as it came fell behind at 119 sensors in the load
+   * test; GridDB's cost is per container per call, and this is what batching it means.
+   * In the pass's transaction, as the minutes are, under the same container locks. A
+   * column the logger did not send (vibration is optional) writes nothing for it.
+   *
+   * Placed once: a reading's time is set the pass it is placed and never again, and a
+   * resend of one already stored is a duplicate, so a pass that is retried adds nothing.
+   */
+  private async writeRawSeconds(m: EntityManager, deviceId: string, seqs: string[], owner: Owner): Promise<number> {
+    const cols = RAW_SECOND_SIGNALS.map((s, i) => `"${s.column}"::float8 AS "v${i}"`).join(', ');
+    const rows: { reading_at: Date; received_at: Date; [k: string]: unknown }[] = await m.query(
+      `SELECT "reading_at", "received_at", ${cols} FROM "motor_sensor_records"
+        WHERE "device_id" = $1 AND "seq" = ANY($2::bigint[]) AND "reading_at" IS NOT NULL`,
+      [deviceId, seqs],
+    );
+    const readings: NewReading[] = [];
+    for (const row of rows) {
+      RAW_SECOND_SIGNALS.forEach((s, i) => {
+        const v = row[`v${i}`];
+        if (v === null || v === undefined || !Number.isFinite(Number(v))) return;
+        readings.push({
+          tenantId: owner.tenant_id, imei: deviceId, signal: s.signal, value: Number(v), unit: s.unit,
+          at: new Date(row.reading_at), receivedAt: new Date(row.received_at), source: 'live',
+        });
+      });
+    }
+    return readings.length ? store.insertReadings(m, readings) : 0;
   }
 
   /**

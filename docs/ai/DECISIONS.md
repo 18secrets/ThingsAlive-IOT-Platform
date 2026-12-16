@@ -1074,6 +1074,45 @@ Decided 2026-12-02 by Tapas, from two options (telemetry only, replace Postgres 
   with the most series this month. Volume backups for `griddb-volume` are a Railway
   dashboard setting, not code, and are Tapas's to switch on.
 
+## D66 — GridDB keeps exactly 90 days; motor loggers' seconds kept for predictive maintenance
+
+Decided by Tapas, 16 December 2026, after the predictive-maintenance load test
+(`docs/ai/evidence/griddb-pdm-loadtest.md`).
+
+- **The hot window is strict.** D65 expired GridDB a whole month at a time, once the month's
+  last day was past the window: a reading lived 90 to ~120 days. Now an hourly pass
+  (`GriddbTrimScheduler`, behind `TELEMETRY_ARCHIVE_ENABLED`) cuts every month back to the
+  start of the UTC day the window begins on, so nothing older than 91 days and an hour
+  is in GridDB. `TELEMETRY_HOT_DAYS` still sets the window.
+- **The archive stays, with no end date.** Tapas chose this over deleting archives at 90
+  days: D14 keeps them as the training history predictive-maintenance models need. Every
+  trim is exported, read back and verified before anything leaves GridDB, as a month's
+  expiry is. `griddb_trim_month` refuses a removal unless every account's count equals
+  a verified archive of exactly that month and that edge. It refuses an edge that is not
+  a day's start or is under D64's 31-day floor, a series the caller did not count, and a
+  tenant session. Trim archives carry `trimmed_before` and are never taken as a
+  whole-month proof, nor the other way round (migration `1767600000000`).
+- **Per-second series live in a container per day.** GridDB removes rows one call at a
+  time. A day of a per-second series is 86,400 rows (~30 min of calls per motor per day
+  at Railway's measured speed), so those series are stored as
+  `tr_<tenant>_<imei>_<signal>_<yyyy_mm_dd>` and trimmed by dropping whole days. A series
+  is per-second exactly when its signal ends in `_1s`. Minute and slower series keep D65's
+  month container and are trimmed row by row (a day of a minute series: 1,440 calls).
+  The catalog stays one row per series per month.
+- **Motor loggers' seconds go to GridDB, batched.** The 30-second motor pass writes each
+  placed second of four signals, `vibration_velocity_1s`, `motor_current_1s`,
+  `supply_voltage_1s` and `motor_temperature_1s`, as one write per logger per pass. The
+  load test showed one call per reading falls behind at 119 sensors whatever the log mode:
+  the cost is per container per call. ~1.6 GB per motor for 90 days, about 30 motors on
+  Dev's 50 GB GridDB volume. **Off until `MOTOR_RAW_SECONDS=on`** on the service that runs
+  the motor pass.
+- **Kept apart from the minute reads.** A read that lists every signal of a device (live
+  alerts, shift scoring, latest values, KPIs) leaves out `_1s` series. A read that names
+  one gets it. Predictive-maintenance baselines over them must ask GridDB for statistics,
+  not raw rows: a raw read past ~1M rows is refused (`CM_MEMORY_LIMIT_EXCEEDED`).
+- **Not yet strict:** `motor_sensor_records` in Postgres follows D64's
+  `MOTOR_RECORDS_RETENTION_DAYS`, which is unset on Dev (kept indefinitely).
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.
