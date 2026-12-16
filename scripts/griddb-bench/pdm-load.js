@@ -323,9 +323,11 @@ async function live(store, { fleet, vib }) {
   const base = cfg.end;
   const { fork } = require('child_process');
   const child = fork(__filename, [], { env: { ...env, PDM_ROLE: 'reader', PDM_LIVE_BASE: String(base) } });
-  const readMs = new Promise((resolve, reject) => {
+  // A reader that dies must not take the write numbers with it: they are the result.
+  child.on('error', () => {});
+  const readMs = new Promise((resolve) => {
     child.once('message', resolve);
-    child.once('exit', (code) => reject(new Error(`live reader exited with ${code} before reporting`)));
+    child.once('exit', (code) => resolve({ stats30d: [], page12h: [], readerExit: code }));
   });
   const writeMs = [];
   let late = 0;
@@ -344,27 +346,35 @@ async function live(store, { fleet, vib }) {
     const wait = t0 + (sec + 1) * 1000 - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   }
-  child.send('stop');
+  if (child.connected) child.send('stop');
   const reads = await readMs;
   out('live', { seconds, rowsPerSec: vib.length + fleet.length / cfg.fleet.stepS, writesOverOneSecond: late,
-    writeMs: dist(writeMs), readStats30dMs: dist(reads.stats30d), readPage12hMs: dist(reads.page12h) });
+    writeMs: dist(writeMs), readStats30dMs: dist(reads.stats30d), readPage12hMs: dist(reads.page12h),
+    readErrors: reads.errors || {}, readerExit: reads.readerExit ?? null });
 }
 
 async function liveReader() {
   const { fleet, vib } = buildSeries();
   const store = connect();
   const base = +env.PDM_LIVE_BASE;
-  const ms = { stats30d: [], page12h: [] };
+  const ms = { stats30d: [], page12h: [], errors: {} };
   let stop = false;
   process.on('message', (m) => { if (m === 'stop') stop = true; });
+  // A read beside a writer can fail with 60157 DS_CONTAINER_UNEXPECTEDLY_REMOVED on a cached
+  // handle (the first run on Railway died of it). Count it, drop the cache, carry on: how
+  // often it happens is itself a finding.
+  const attempt = async (list, fn) => {
+    const t = now();
+    try { await fn(); list.push(now() - t); } catch (e) {
+      const code = errText(e).split(' ')[0] === '-1' ? errText(e).split('|')[1].trim().split(' ')[0] : 'other';
+      ms.errors[code] = (ms.errors[code] || 0) + 1;
+      handles.delete(store);
+    }
+  };
   for (let i = 0; !stop; i++) {
-    let t = now();
     const pool = vib.length ? vib : fleet;
-    await readStats(store, pool[i % pool.length], base - 30 * DAY, base);
-    ms.stats30d.push(now() - t);
-    t = now();
-    await readRaw(store, fleet[i % fleet.length], base - 12 * 3600_000, base + DAY);
-    ms.page12h.push(now() - t);
+    await attempt(ms.stats30d, () => readStats(store, pool[i % pool.length], base - 30 * DAY, base));
+    await attempt(ms.page12h, () => readRaw(store, fleet[i % fleet.length], base - 12 * 3600_000, base + DAY));
     // Let the stop message in: every GridDB call above returned without yielding.
     await new Promise((r) => setImmediate(r));
   }
