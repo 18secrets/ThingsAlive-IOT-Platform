@@ -25,12 +25,16 @@ const cfg = {
   // real one usually does. A fixed start, so a rerun writes the same containers.
   start: Date.parse(env.START || '2026-09-16T00:00:00Z'),
   fleet: { assets: +(env.FLEET_ASSETS || 17), signals: +(env.FLEET_SIGNALS || 10), stepS: +(env.FLEET_STEP_S || 30) },
+  // A named list replaces the generic fleet signals, so a run can carry the construction
+  // demo's own sensors rather than placeholders; its length sets the count.
+  signalNames: env.SIGNAL_NAMES ? env.SIGNAL_NAMES.split(',') : null,
   vib: { motors: +(env.VIB_MOTORS || 20), axes: 3, stepS: +(env.VIB_STEP_S || 1) },
   liveMinutes: +(env.LIVE_MINUTES || 10),
   readRuns: +(env.READ_RUNS || 5),
   phases: (env.PHASES || 'schema,load,count,reads,live').split(','),
 };
 cfg.end = cfg.start + cfg.days * 86400_000;
+if (cfg.signalNames) cfg.fleet.signals = cfg.signalNames.length;
 
 const FLEET_SIGNALS = ['temp_bearing', 'temp_winding', 'current_r', 'current_y', 'current_b',
   'voltage', 'rpm', 'pressure', 'flow', 'fuel_level', 'engine_hours', 'battery'];
@@ -41,7 +45,8 @@ function buildSeries() {
   for (let a = 0; a < cfg.fleet.assets; a++) {
     const imei = String(860000000000000 + a);
     for (let s = 0; s < cfg.fleet.signals; s++) {
-      fleet.push({ idx: fleet.length, imei, signal: FLEET_SIGNALS[s % FLEET_SIGNALS.length], unit: 'u', stepS: cfg.fleet.stepS });
+      const names = cfg.signalNames || FLEET_SIGNALS;
+      fleet.push({ idx: fleet.length, imei, signal: names[s % names.length], unit: 'u', stepS: cfg.fleet.stepS });
     }
   }
   const vib = [];
@@ -152,6 +157,7 @@ async function schema(store, all) {
 // batched ingest uses. A chunk never crosses a month (chunks are whole hours or days and
 // months start at midnight UTC), so each series has one container per call.
 async function load(store, group, series, chunkS, progressRows) {
+  if (!series.length) return;
   const stepS = series[0].stepS;
   const perChunk = chunkS / stepS;
   const totalSteps = (cfg.days * 86400) / stepS;
@@ -277,8 +283,10 @@ async function measure(step, fn) {
 const DAY = 86400_000;
 
 async function reads(store, { fleet, vib }) {
-  const v = vib[0];
-  const motor = vib.filter((s) => s.imei === v.imei);
+  // With no motors configured (an all-sensors run), the single-series reads use the
+  // first fleet series and "motor" means that machine's sensors.
+  const v = vib[0] || fleet[0];
+  const motor = (vib.length ? vib : fleet).filter((s) => s.imei === v.imei);
   const machine = fleet.filter((s) => s.imei === fleet[0].imei);
   const end = cfg.end;
   for (const [name, span] of [['1h', 3600_000], ['1d', DAY], ['7d', 7 * DAY], ['30d', 30 * DAY], ['90d', 90 * DAY]]) {
@@ -351,7 +359,8 @@ async function liveReader() {
   process.on('message', (m) => { if (m === 'stop') stop = true; });
   for (let i = 0; !stop; i++) {
     let t = now();
-    await readStats(store, vib[i % vib.length], base - 30 * DAY, base);
+    const pool = vib.length ? vib : fleet;
+    await readStats(store, pool[i % pool.length], base - 30 * DAY, base);
     ms.stats30d.push(now() - t);
     t = now();
     await readRaw(store, fleet[i % fleet.length], base - 12 * 3600_000, base + DAY);
@@ -368,9 +377,18 @@ async function main() {
   out('start', { cfg, series: { fleet: series.fleet.length, vib: series.vib.length },
     expectedRows: { fleet: series.fleet.length * cfg.days * 86400 / cfg.fleet.stepS, vib: series.vib.length * cfg.days * 86400 / cfg.vib.stepS } });
   const store = connect();
+  // Drops every container this configuration names, to free the volume before a run
+  // with a different shape. GridDB cannot list containers by prefix, so the
+  // configuration that wrote them is the only way to name them.
+  if (cfg.phases.includes('drop')) {
+    let n = 0;
+    for (const s of all) for (const m of monthsBetween(cfg.start, cfg.end + 86400_000)) { await store.dropContainer(containerName(s, m)); n++; }
+    out('drop', { containers: n });
+  }
   if (cfg.phases.includes('schema')) await schema(store, all);
   if (cfg.phases.includes('load')) {
-    await load(store, 'fleet', series.fleet, 86400, 5_000_000);
+    // A day a batch at 30 s; an hour at faster sampling, or one call holds millions of rows.
+    await load(store, 'fleet', series.fleet, cfg.fleet.stepS >= 30 ? 86400 : 3600, 5_000_000);
     await load(store, 'vib', series.vib, 3600, 20_000_000);
   }
   if (cfg.phases.includes('count')) await count(store, all);
