@@ -322,7 +322,12 @@ async function reads(store, { fleet, vib }) {
 async function live(store, { fleet, vib }) {
   const base = cfg.end;
   const { fork } = require('child_process');
-  const child = fork(__filename, [], { env: { ...env, PDM_ROLE: 'reader', PDM_LIVE_BASE: String(base) } });
+  // LIVE_READER=0 writes alone: with the reader running, its ~130 reads a second share the
+  // server with the writer, and the write times alone would not say which one they measure.
+  const child = env.LIVE_READER === '0'
+    ? Object.assign(new (require('events').EventEmitter)(), { connected: false })
+    : fork(__filename, [], { env: { ...env, PDM_ROLE: 'reader', PDM_LIVE_BASE: String(base) } });
+  if (env.LIVE_READER === '0') setImmediate(() => child.emit('message', { stats30d: [], page12h: [], errors: {}, readerExit: 'off' }));
   // A reader that dies must not take the write numbers with it: they are the result.
   child.on('error', () => {});
   const readMs = new Promise((resolve) => {
