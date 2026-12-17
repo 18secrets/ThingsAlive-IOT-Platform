@@ -49,9 +49,7 @@ import {
   AlertRow, FailureModeRow, filled, KpiWidgetData, MachineRow, PageReadiness, PageWidget,
   ParameterRow, READINESS_SEVERITY, ReadinessRow, signalReadiness, SiteKpiData, unfilled,
 } from './page-widgets';
-import { telemetry } from '../telemetry/store/telemetry-store.factory';
-
-const store = telemetry;
+import { scopedTelemetry } from '../telemetry/store/scoped-telemetry';
 
 const KPI_TYPES: ReadonlySet<WidgetType> = new Set(['kpi_number', 'kpi_gauge', 'kpi_chart']);
 const OPEN_ALERT_STATES = ['open', 'acknowledged'];
@@ -177,8 +175,6 @@ function markerReadiness(
 
 @Injectable()
 export class PageService {
-  private readonly reader = telemetry;
-
   constructor(
     private readonly ds: DataSource,
     private readonly kpis: KpiEvaluatorService,
@@ -218,13 +214,14 @@ export class PageService {
       throw new NotFoundException('No such equipment in this account.');
     }
     const window = eventWindow(from, to, now);
-    return withTenantSession(this.ds, scope, async (m) => {
-      const profile = await m.getRepository(EquipmentProfile).findOne({
-        where: { tenantId: scope.tenantId, sourceSystem: ref.sourceSystem, externalId: ref.externalId },
-      });
-      if (!profile) throw new NotFoundException('No such equipment in this account.');
-      return readMachineEvents(m, this.reader, scope.tenantId, profile, window);
-    });
+    const profile = await withTenantSession(this.ds, scope, (m) => m.getRepository(EquipmentProfile).findOne({
+      where: { tenantId: scope.tenantId, sourceSystem: ref.sourceSystem, externalId: ref.externalId },
+    }));
+    if (!profile) throw new NotFoundException('No such equipment in this account.');
+    // D67: the readings are read between transactions, not inside one.
+    return readMachineEvents(
+      (fn) => withTenantSession(this.ds, scope, fn), scopedTelemetry(this.ds, scope), scope.tenantId, profile, window,
+    );
   }
 
   async machinePage(scope: RequestScope, ref: EquipmentRef, at: Date = new Date()): Promise<MachinePage> {
@@ -545,49 +542,51 @@ export class PageService {
       | { ok: false; readiness: Exclude<PageReadiness, 'ready'>; reason: string }>();
     if (!signals.length) return result;
 
-    return withTenantSession(this.ds, scope, async (m) => {
-      const from = new Date(at.getTime() - SIGNAL_CHART_WINDOW_MS);
+    const from = new Date(at.getTime() - SIGNAL_CHART_WINDOW_MS);
+    // The bindings and units in one transaction, the readings after it has committed
+    // (D67): a chart's GridDB read never holds a connection.
+    const { segments, units } = await withTenantSession(this.ds, scope, async (m) => {
       // The device behind each signal is the binding's, over the chart's window
       // (task QFIX-DEVICES) — the same source the KPI widgets and coverage read, so
       // the chart cannot show readings for a signal the page calls unbound, or none
       // for one it calls ready.
-      const segments = overlapping(
+      const segs = overlapping(
         await bindingSegments(m, scope.tenantId, ref, signals, { by: 'signalKey', componentId: '' }), from, at,
       );
-      const bound = new Set(segments.map((s) => s.signal));
-      for (const s of signals) {
-        if (!bound.has(s)) result.set(s, { ok: false, readiness: 'not_configured', reason: 'unbound' });
-      }
-      if (!segments.length) return result;
-      const units = new Map<string, string | null>();
-      if (classSlug) {
+      const unitOf = new Map<string, string | null>();
+      if (segs.length && classSlug) {
         const cls = await m.getRepository(ClientEquipmentClass).findOne({ where: { tenantId: scope.tenantId, slug: classSlug } });
-        for (const s of cls?.expectedSignals ?? []) units.set(s.signal, s.unit);
+        for (const s of cls?.expectedSignals ?? []) unitOf.set(s.signal, s.unit);
       }
-      const bucketSeconds = pickBucketSeconds(SIGNAL_CHART_WINDOW_MS / 1000);
-      const bucketed = await this.reader.readBucketedSegments(
-        m, scope.tenantId, segments.map(({ signal, imei, from: f, to }) => ({ signal, imei, from: f, to })),
-        bucketSeconds, from, at,
-      );
-
-      for (const signal of signals) {
-        if (!bound.has(signal)) continue;
-        const rows = bucketed.get(signal) ?? [];
-        if (!rows.length) {
-          result.set(signal, { ok: false, readiness: 'not_available', reason: 'no_readings' });
-          continue;
-        }
-        const byBucket = new Map(rows.map((r) => [r.bucket.getTime(), r.avg]));
-        const points: { t: string; v: number | null }[] = [];
-        const start = Math.floor(from.getTime() / 1000 / bucketSeconds) * bucketSeconds;
-        for (let epoch = start; epoch <= at.getTime() / 1000; epoch += bucketSeconds) {
-          points.push({ t: new Date(epoch * 1000).toISOString(), v: byBucket.get(epoch * 1000) ?? null });
-        }
-        const newest = rows.reduce((a, b) => (b.bucket.getTime() > a.bucket.getTime() ? b : a));
-        result.set(signal, { ok: true, latest: newest.last, data: { signal, unit: units.get(signal) ?? null, points } });
-      }
-      return result;
+      return { segments: segs, units: unitOf };
     });
+    const bound = new Set(segments.map((s) => s.signal));
+    for (const s of signals) {
+      if (!bound.has(s)) result.set(s, { ok: false, readiness: 'not_configured', reason: 'unbound' });
+    }
+    if (!segments.length) return result;
+    const bucketSeconds = pickBucketSeconds(SIGNAL_CHART_WINDOW_MS / 1000);
+    const bucketed = await scopedTelemetry(this.ds, scope).readBucketedSegments(
+      segments.map(({ signal, imei, from: f, to }) => ({ signal, imei, from: f, to })), bucketSeconds, from, at,
+    );
+
+    for (const signal of signals) {
+      if (!bound.has(signal)) continue;
+      const rows = bucketed.get(signal) ?? [];
+      if (!rows.length) {
+        result.set(signal, { ok: false, readiness: 'not_available', reason: 'no_readings' });
+        continue;
+      }
+      const byBucket = new Map(rows.map((r) => [r.bucket.getTime(), r.avg]));
+      const points: { t: string; v: number | null }[] = [];
+      const start = Math.floor(from.getTime() / 1000 / bucketSeconds) * bucketSeconds;
+      for (let epoch = start; epoch <= at.getTime() / 1000; epoch += bucketSeconds) {
+        points.push({ t: new Date(epoch * 1000).toISOString(), v: byBucket.get(epoch * 1000) ?? null });
+      }
+      const newest = rows.reduce((a, b) => (b.bucket.getTime() > a.bucket.getTime() ? b : a));
+      result.set(signal, { ok: true, latest: newest.last, data: { signal, unit: units.get(signal) ?? null, points } });
+    }
+    return result;
   }
 
   /** Open alerts for a set of machines, in one call, with each one's signal read
@@ -837,7 +836,7 @@ export class PageService {
     ];
     const carryWindowStart = new Date(at.getTime() - MAX_CARRY_SECONDS * 1000);
     const rows: { source_system: string; external_id: string; role: string; value: number; source_timestamp: Date }[] =
-      await withTenantSession(this.ds, scope, (m) => store.latestPerBoundRole(m, scope.tenantId, refs, at, twinTelemetryRoles));
+      await scopedTelemetry(this.ds, scope).latestPerBoundRole(refs, at, twinTelemetryRoles);
 
     const dutySnapshots = new Map<string, Map<string, number>>();
     for (const r of rows) {

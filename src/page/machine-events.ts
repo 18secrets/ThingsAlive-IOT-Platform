@@ -4,7 +4,7 @@ import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { Reading } from '../catalog/formula/baseline-operators';
 import { chainForEquipment, resolveParameters } from '../parameters/services/parameter-resolution';
 import { bindingSegments, overlapping } from '../signal-binding/services/signal-binding.service';
-import type { TelemetryStore } from '../telemetry/store/telemetry-store';
+import type { ScopedTelemetryReader } from '../telemetry/store/scoped-telemetry';
 
 /**
  * A pump's event history (Crompton U6, 11 Nov 2026): starts, trips with their reason, and
@@ -55,18 +55,22 @@ export function eventWindow(from: Date | undefined, to: Date | undefined, now: D
   return { from: start, to: end };
 }
 
+/**
+ * `session` opens a short tenant transaction for each database step, and `reader` reads
+ * the readings with none open (D67): the bindings, then GridDB, then the voltage band.
+ */
 export async function readMachineEvents(
-  m: EntityManager, reader: TelemetryStore, tenantId: string, profile: EquipmentProfile,
-  window: { from: Date; to: Date },
+  session: <R>(fn: (m: EntityManager) => Promise<R>) => Promise<R>, reader: ScopedTelemetryReader,
+  tenantId: string, profile: EquipmentProfile, window: { from: Date; to: Date },
 ): Promise<MachineEvents> {
   const ref = { sourceSystem: profile.sourceSystem, externalId: profile.externalId };
   const signals = [...Object.keys(COUNT_SIGNALS), ...VOLTAGE_SIGNALS];
   const segments = overlapping(
-    await bindingSegments(m, tenantId, ref, signals, { by: 'signalKey', componentId: '' }), window.from, window.to,
+    await session((m) => bindingSegments(m, tenantId, ref, signals, { by: 'signalKey', componentId: '' })), window.from, window.to,
   );
   const bound = new Set(segments.map((s) => s.signal));
   const readings = segments.length
-    ? await reader.readSegments(m, tenantId, segments.map(({ signal, imei, from, to }) => ({ signal, imei, from, to })), window.from, window.to)
+    ? await reader.readSegments(segments.map(({ signal, imei, from, to }) => ({ signal, imei, from, to })), window.from, window.to)
     : new Map<string, Reading[]>();
 
   const events: MachineEvent[] = [];
@@ -83,7 +87,8 @@ export async function readMachineEvents(
   if (!VOLTAGE_SIGNALS.some((s) => bound.has(s))) {
     unavailable.push({ kind: 'voltage', reason: 'unbound' });
   } else {
-    const band = await resolveParameters(m, tenantId, chainForEquipment(profile), ['voltage_warn_low', 'voltage_warn_high'], window.to);
+    const band = await session((m) =>
+      resolveParameters(m, tenantId, chainForEquipment(profile), ['voltage_warn_low', 'voltage_warn_high'], window.to));
     const low = numberOf(band.get('voltage_warn_low')?.value);
     const high = numberOf(band.get('voltage_warn_high')?.value);
     if (low === null && high === null) unavailable.push({ kind: 'voltage', reason: 'no_voltage_band' });

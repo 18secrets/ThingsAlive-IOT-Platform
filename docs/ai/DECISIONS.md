@@ -1113,6 +1113,53 @@ Decided by Tapas, 16 December 2026, after the predictive-maintenance load test
 - **Not yet strict:** `motor_sensor_records` in Postgres follows D64's
   `MOTOR_RECORDS_RETENTION_DAYS`, which is unset on Dev (kept indefinitely).
 
+## D67 — A telemetry read waits on GridDB without holding a database connection
+
+Decided by Tapas, 17 December 2026, after GridDB was redeployed onto a new address and the
+API stopped answering, logins included, until it was restarted. **Amends D65** for reads
+only.
+
+- **What happened:** every telemetry read ran inside its caller's transaction: a catalog
+  lookup in Postgres, then window reads in GridDB. While GridDB was being read, the
+  connection sat idle in that transaction. When GridDB stopped answering, those idle
+  sessions took the whole pool, and a login had no connection to run on. !338 bounded each
+  GridDB call at 15 seconds and !340 ends a session left idle in a transaction for 15
+  minutes. Those are safety nets. This decision removes the cause on the read path.
+- **The rule:** a read looks up the catalog (`telemetry_series_month`, bindings) in a
+  short tenant transaction that commits at once, then reads GridDB with no connection
+  held. Row-level security still decides which series the tenant may see, before GridDB
+  is asked anything. That is G01's guarantee, unchanged. The entry point is
+  `scopedTelemetry(ds, scope)`, or `scopedTelemetryFor(ds, tenantId)` for work with no
+  request behind it (`src/telemetry/store/scoped-telemetry.ts`). It takes the same read
+  methods as the store, without the manager and the tenant.
+- **Callers move their reads out of their own transactions.** A caller that reads, then
+  computes, then writes becomes: settings in one transaction, telemetry with none, results
+  in another. The store's methods are unchanged, because they take anything with a
+  `query`.
+- **Writes are untouched.** A write holds D65's container lock across its GridDB write,
+  and the lock lasts only as long as the transaction that holds it.
+- **Out of scope:** Vani answers, rec frames, outbox emails and the GridDB expiry hold
+  their transactions across a model call, a send or a drop, on purpose: each lock is what
+  stops the same work being done twice. Changing any of them is a separate decision.
+- **The cost is consistency across statements.** Each catalog lookup is its own snapshot,
+  and so are the caller's own reads before and after it. Readings are appended, not
+  edited, so the worst case is a series that has just started showing up one call late.
+  Each lookup also costs four statements instead of one (begin, tenant setting, query,
+  commit). So a read takes the catalog once for all its segments, never once per segment
+  (`segmentRows`, as `latestPerSignalInSegments` already did).
+- **Proof:** `test/scoped-telemetry.spec.ts` holds GridDB still and reads
+  `pg_stat_activity`. The old path leaves one session idle in transaction, and the D67
+  reader leaves none. The same spec shows a tenant cannot read another's series by naming
+  its device, and that the reader answers exactly what the old path answers.
+- **Delivered in steps, one merge request per area, each with a full-suite run:**
+  1. The reader, plus the pages (machine page twin data, signal charts, machine events),
+     geofence fleet status and GridDB timing.
+  2. KPI evaluator, operating gate and OEE.
+  3. Prediction, baselines and the rec engine.
+  4. Forecast and warm start.
+  5. Evaluation and replay.
+  6. Everything else. Seeds may keep the old path.
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.
