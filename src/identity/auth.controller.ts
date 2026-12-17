@@ -67,7 +67,7 @@ export class AuthController {
     const platformUser = await this.platformCredentials.findByEmail(body.email);
     if (platformUser) {
       const clientTwin = await this.credentials.hasAccount(body.email);
-      if (clientTwin && !this.passwords.verify(body.password, platformUser.passwordHash)) {
+      if (clientTwin && !(await this.passwords.check(body.password, platformUser.passwordHash))) {
         return this.credentials.signIn(body.email, body.password, { ipAddress: ip, userAgent });
       }
       return this.platformCredentials.signIn(body.email, body.password, { ipAddress: ip, userAgent });
