@@ -1,4 +1,4 @@
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { RequestScope } from '../../auth/types/request-scope';
 import { withTenantId } from '../../scope/tenant-session';
 import type { Reading } from './telemetry-store';
@@ -66,7 +66,39 @@ export function scopedTelemetry(ds: DataSource, scope: RequestScope): ScopedTele
 
 /** The same reader for work with a tenant but no request behind it, as `withTenantId` is to `withTenantSession`. */
 export function scopedTelemetryFor(ds: DataSource, tenantId: string): ScopedTelemetryReader {
-  const q: Queryable = { query: (sql, parameters) => withTenantId(ds, tenantId, (m) => m.query(sql, parameters)) };
+  return readerOver({ query: (sql, parameters) => withTenantId(ds, tenantId, (m) => m.query(sql, parameters)) }, tenantId);
+}
+
+/**
+ * The same methods through a transaction the caller already holds: the old way, which
+ * keeps that transaction open while GridDB answers. For code that is shared with callers
+ * D67 has not reached yet, so one function can serve both until they have all moved.
+ */
+export function telemetryWithin(m: Queryable, tenantId: string): ScopedTelemetryReader {
+  return readerOver(m, tenantId);
+}
+
+/**
+ * What a reader of one tenant's data needs: a way to run database work, and telemetry.
+ * `tenantReads` gives each `run` a short transaction of its own and reads telemetry with
+ * none open (D67); `withinTransaction` runs everything in a transaction the caller holds,
+ * for callers that have not moved yet. Code that takes this works with either, which is
+ * how a function shared across D67's steps moves once rather than once per caller.
+ */
+export interface TenantReads {
+  run<R>(fn: (m: EntityManager) => Promise<R>): Promise<R>;
+  telemetry: ScopedTelemetryReader;
+}
+
+export function tenantReads(ds: DataSource, tenantId: string): TenantReads {
+  return { run: (fn) => withTenantId(ds, tenantId, fn), telemetry: scopedTelemetryFor(ds, tenantId) };
+}
+
+export function withinTransaction(m: EntityManager, tenantId: string): TenantReads {
+  return { run: (fn) => fn(m), telemetry: telemetryWithin(m, tenantId) };
+}
+
+function readerOver(q: Queryable, tenantId: string): ScopedTelemetryReader {
   // The store is resolved at each call, as the `telemetry` proxy does, so a spec that
   // chooses its backend after this module loads is still testing the backend it chose.
   const s = () => telemetryStore();

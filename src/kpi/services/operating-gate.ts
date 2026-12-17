@@ -5,8 +5,7 @@ import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { bindingSegments, overlapping } from '../../signal-binding/services/signal-binding.service';
 import { AVAILABILITY_SIGNALS, operatingIntervals } from '../../utilization/services/availability';
 import { EquipmentRef } from '../types';
-import { telemetry } from '../../telemetry/store/telemetry-store.factory';
-import type { TelemetryStore } from '../../telemetry/store/telemetry-store';
+import { TenantReads, withinTransaction } from '../../telemetry/store/scoped-telemetry';
 
 /**
  * The machine's operating periods across a window (task QFIX-BASELINE) — Availability's
@@ -21,18 +20,32 @@ import type { TelemetryStore } from '../../telemetry/store/telemetry-store';
  */
 export async function loadOperatingGate(
   m: EntityManager, tenantId: string, equipment: EquipmentRef, from: Date, to: Date,
-  reader: TelemetryStore = telemetry,
 ): Promise<OperatingGate> {
-  const shifts = await m.getRepository(EquipmentShift).find({
-    where: { tenantId, sourceSystem: equipment.sourceSystem, externalId: equipment.externalId, status: 'active' },
-  });
-  if (!shifts.length) return { scheduled: false, periods: [] };
+  return loadOperatingGateWith(withinTransaction(m, tenantId), tenantId, equipment, from, to);
+}
 
-  const segments = await bindingSegments(
-    m, tenantId, equipment, [...AVAILABILITY_SIGNALS], { by: 'signalKey', componentId: '' },
-  );
-  const bySignal = await reader.readSegments(
-    m, tenantId,
+/**
+ * The gate through `TenantReads` (D67): the schedule and bindings in one short
+ * transaction, the engine-state readings with none open. `loadOperatingGate` is this
+ * through the caller's own transaction, for the callers D67 has not moved yet.
+ */
+export async function loadOperatingGateWith(
+  reads: TenantReads, tenantId: string, equipment: EquipmentRef, from: Date, to: Date,
+): Promise<OperatingGate> {
+  const loaded = await reads.run(async (m) => {
+    const shifts = await m.getRepository(EquipmentShift).find({
+      where: { tenantId, sourceSystem: equipment.sourceSystem, externalId: equipment.externalId, status: 'active' },
+    });
+    if (!shifts.length) return null;
+    const segments = await bindingSegments(
+      m, tenantId, equipment, [...AVAILABILITY_SIGNALS], { by: 'signalKey', componentId: '' },
+    );
+    return { shifts, segments };
+  });
+  if (!loaded) return { scheduled: false, periods: [] };
+  const { shifts, segments } = loaded;
+
+  const bySignal = await reads.telemetry.readSegments(
     overlapping(segments, from, to).map(({ signal, imei, from: f, to: t }) => ({ signal, imei, from: f, to: t })),
     from, to,
   );

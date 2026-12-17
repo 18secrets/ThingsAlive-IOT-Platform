@@ -1151,6 +1151,13 @@ only.
   `pg_stat_activity`. The old path leaves one session idle in transaction, and the D67
   reader leaves none. The same spec shows a tenant cannot read another's series by naming
   its device, and that the reader answers exactly what the old path answers.
+- **A function shared across steps takes `TenantReads`, not a manager.** It has `run(fn)`
+  for database work and `telemetry` for readings. `tenantReads(ds, tenantId)` gives each
+  `run` its own short transaction and reads with none open. `withinTransaction(m,
+  tenantId)` runs everything in the caller's transaction, the old way, for a caller whose
+  step has not come yet. So the operating gate and the KPI batch move once, and each caller
+  changes only which of the two it passes. The ones still passing `withinTransaction` are
+  the work that remains.
 - **Delivered in steps, one merge request per area, each with a full-suite run:**
   1. The reader, plus the pages (machine page twin data, signal charts, machine events),
      geofence fleet status and GridDB timing.
