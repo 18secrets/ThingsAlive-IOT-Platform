@@ -36,9 +36,12 @@ export class GriddbTimingService {
 
   async measure(now = new Date()): Promise<TimingReport> {
     const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString().slice(0, 10);
+    // Minute series only: the reads timed here are the dashboards', and a month of a
+    // per-second series (D66) is past what GridDB returns to one query.
     const [busiest] = await runTenantSpanning(this.ds, 'griddb timing: busiest device', (m) => m.query(
       `SELECT tenant_id, imei, array_agg(signal ORDER BY signal) AS signals FROM telemetry_series_month
-        WHERE month = $1::date GROUP BY tenant_id, imei ORDER BY count(*) DESC, tenant_id, imei LIMIT 1`,
+        WHERE month = $1::date AND right(signal, 3) <> '_1s'
+        GROUP BY tenant_id, imei ORDER BY count(*) DESC, tenant_id, imei LIMIT 1`,
       [month],
     )) as { tenant_id: string; imei: string; signals: string[] }[];
     if (!busiest) return { at: now.toISOString(), series: null, timings: [] };

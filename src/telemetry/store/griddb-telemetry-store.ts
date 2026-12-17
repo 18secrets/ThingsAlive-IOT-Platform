@@ -1,5 +1,5 @@
 import { EntityManager } from 'typeorm';
-import { containerName, ExpiryStore, MirrorReading, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore } from '../griddb/griddb-store';
+import { containerName, ExpiryStore, MirrorReading, monthContainers, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore } from '../griddb/griddb-store';
 import { BucketAggregate, MachineRef, NewReading, Queryable, Reading, TelemetrySegment, TelemetryStore } from './telemetry-store';
 
 /** A month of a series that the catalog says holds readings inside the asked window. */
@@ -489,15 +489,14 @@ export class GriddbTelemetryStore implements TelemetryStore {
   async removeAccount(m: Queryable, tenantId: string): Promise<number> {
     const drop = this.gd.drop?.bind(this.gd);
     if (!drop) throw new Error('This GridDB backend cannot drop a month, so an account\'s readings cannot be removed');
-    const months = await this.catalog(m, { tenants: [tenantId] });
-    const named = months
-      .map((mo) => ({ mo, name: containerName({ tenantId, imei: mo.imei, signal: mo.signal, sourceTimestamp: mo.month }) }))
-      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const { name } of named) {
+    const months = await this.catalog(m, { tenants: [tenantId], raw: true });
+    // Every container's lock, a per-second series' days included (D66), in name order.
+    const names = months.flatMap((mo) => monthContainers(key(tenantId, mo), mo.month).map((c) => c.name)).sort();
+    for (const name of names) {
       await m.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`griddb-container:${name}`]);
     }
-    for (const { mo } of named) await drop(key(tenantId, mo), mo.month);
-    return named.length;
+    for (const mo of months) await drop(key(tenantId, mo), mo.month);
+    return months.length;
   }
 
   /**
@@ -535,7 +534,10 @@ export class GriddbTelemetryStore implements TelemetryStore {
     const byContainer = new Map<string, NewReading[]>();
     for (const r of rows) {
       const name = containerName({ tenantId: r.tenantId, imei: r.imei, signal: r.signal, sourceTimestamp: r.at });
-      byContainer.set(name, [...(byContainer.get(name) ?? []), r]);
+      // Pushed, not spread: a pass of per-second rows is thousands to one container (D66).
+      const list = byContainer.get(name);
+      if (list) list.push(r);
+      else byContainer.set(name, [r]);
     }
     const names = [...byContainer.keys()].sort();
     for (const name of names) {
@@ -619,9 +621,14 @@ export class GriddbTelemetryStore implements TelemetryStore {
    * so the row-level policy has already removed every series the session may not see.
    * `from`/`to` keep the months whose readings overlap `[from, to]`; `arrivedAfter`
    * those that took a reading after that moment.
+   *
+   * "Any signal" leaves out the per-second series (D66) unless `raw` asks for them: the
+   * reads that list every signal (live alerts, shift scoring, latest values, KPIs) were
+   * written for minute data, and 86,400 rows a day per series would change what they
+   * answer and how long they take. A read that names a `_1s` signal still gets it.
    */
   private async catalog(m: Queryable, q: {
-    tenants: string[]; imeis?: string[]; signals?: string[]; from?: Date; to?: Date; arrivedAfter?: Date;
+    tenants: string[]; imeis?: string[]; signals?: string[]; from?: Date; to?: Date; arrivedAfter?: Date; raw?: boolean;
   }): Promise<CatalogMonth[]> {
     if ((q.imeis && !q.imeis.length) || (q.signals && !q.signals.length)) return [];
     const rows: CatalogMonth[] = await m.query(
@@ -632,8 +639,9 @@ export class GriddbTelemetryStore implements TelemetryStore {
           AND ($4::timestamptz IS NULL OR "last_at" >= $4)
           AND ($5::timestamptz IS NULL OR "first_at" <= $5)
           AND ($6::timestamptz IS NULL OR "last_received_at" > $6)
+          AND ($3::text[] IS NOT NULL OR $7::boolean OR right("signal", 3) <> '_1s')
         ORDER BY "tenant_id", "imei", "signal", "month"`,
-      [q.tenants, q.imeis ?? null, q.signals ?? null, q.from ?? null, q.to ?? null, q.arrivedAfter ?? null],
+      [q.tenants, q.imeis ?? null, q.signals ?? null, q.from ?? null, q.to ?? null, q.arrivedAfter ?? null, q.raw ?? false],
     );
     return rows.map((r) => ({ ...r, month: utcMonth(r.month), first_at: new Date(r.first_at), last_at: new Date(r.last_at) }));
   }

@@ -7,6 +7,7 @@ import { GriddbHealthScheduler } from './griddb-health.scheduler';
 import { GriddbHealthService } from './griddb-health.service';
 import { GriddbTimingController } from './griddb-timing.controller';
 import { GriddbTimingService } from './griddb-timing.service';
+import { GriddbTrimScheduler } from './griddb-trim.scheduler';
 import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from './griddb-store';
 
 /**
@@ -30,6 +31,7 @@ import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from '.
     GriddbHealthScheduler,
     GriddbExpiryService,
     GriddbExpiryScheduler,
+    GriddbTrimScheduler,
     GriddbTimingService,
   ],
   exports: [GriddbHealthService, GriddbExpiryService],

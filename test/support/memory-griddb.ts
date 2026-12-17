@@ -1,7 +1,7 @@
 import { DataSource } from 'typeorm';
 import { runTenantSpanning } from '../../src/scope/tenant-session';
 import {
-  containerName, MirrorReading, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore,
+  containerName, MirrorReading, monthContainers, SeriesBackend, SeriesKey, SeriesRow, TelemetryWriteStore,
 } from '../../src/telemetry/griddb/griddb-store';
 import { NewReading, Queryable } from '../../src/telemetry/store/telemetry-store';
 import { setTelemetryStoreForTests, telemetry } from '../../src/telemetry/store/telemetry-store.factory';
@@ -39,8 +39,9 @@ export class MemoryGridDb implements SeriesBackend, TelemetryWriteStore {
     }
     return readings.length;
   }
+  // A month is one container, or a day each for a per-second series (D66), as in GridDB.
   private rows(key: SeriesKey, month: Date) {
-    return [...(this.containers.get(containerName({ ...key, sourceTimestamp: month }))?.values() ?? [])]
+    return monthContainers(key, month).flatMap(({ name }) => [...(this.containers.get(name)?.values() ?? [])])
       .sort((a, b) => a.at.getTime() - b.at.getTime());
   }
   async window(key: SeriesKey, month: Date, from: Date, to: Date) {
@@ -52,9 +53,21 @@ export class MemoryGridDb implements SeriesBackend, TelemetryWriteStore {
     return this.rows(key, month).filter((r) => r.at >= notBefore && r.at <= notAfter).pop() ?? null;
   }
   async drop(key: SeriesKey, month: Date) {
-    const name = containerName({ ...key, sourceTimestamp: month });
-    this.containers.delete(name);
-    this.keys.delete(name);
+    for (const { name } of monthContainers(key, month)) {
+      this.containers.delete(name);
+      this.keys.delete(name);
+    }
+  }
+  /** GridDB's trim: readings of the month before `before` removed, emptied containers gone. */
+  async trim(key: SeriesKey, month: Date, before: Date) {
+    let removed = 0;
+    for (const { name } of monthContainers(key, month)) {
+      const rows = this.containers.get(name);
+      if (!rows) continue;
+      for (const [t] of rows) if (t < before.getTime()) { rows.delete(t); removed++; }
+      if (!rows.size) { this.containers.delete(name); this.keys.delete(name); }
+    }
+    return removed;
   }
   /** The stored row at one reading's key, or undefined. */
   held(tenantId: string, imei: string, signal: string, at: Date): SeriesRow | undefined {
