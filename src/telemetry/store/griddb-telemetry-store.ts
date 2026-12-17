@@ -672,10 +672,18 @@ export class GriddbTelemetryStore implements TelemetryStore {
     m: Queryable, tenantId: string, segments: TelemetrySegment[], from: Date, to: Date,
   ): Promise<TaggedRow[]> {
     const out: TaggedRow[] = [];
-    for (const s of segments) {
+    const live = segments.filter((s) => maxDate(s.from, from) <= to);
+    if (!live.length) return out;
+    // One catalog read for every segment, as latestPerSignalInSegments does, then each
+    // segment takes its own months. A read per segment cost a round trip per chart, and
+    // under D67 each catalog read is its own short transaction, so it cost four.
+    const floor = new Date(Math.min(...live.map((s) => maxDate(s.from, from).getTime())));
+    const catalog = await this.months(m, tenantId, unique(live.map((s) => s.imei)), unique(live.map((s) => s.signal)), floor, to);
+    for (const s of live) {
       const lo = maxDate(s.from, from);
-      if (to < lo) continue;
-      const rows = await this.rowsIn(m, tenantId, await this.months(m, tenantId, [s.imei], [s.signal], lo, to), lo, to);
+      const months = catalog.filter((mo) => mo.imei === s.imei && mo.signal === s.signal
+        && new Date(mo.last_at) >= lo && new Date(mo.first_at) <= to);
+      const rows = await this.rowsIn(m, tenantId, months, lo, to);
       for (const r of rows) if (!s.to || r.at < s.to) out.push(r);
     }
     return out;

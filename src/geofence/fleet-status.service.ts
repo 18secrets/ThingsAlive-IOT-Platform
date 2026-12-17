@@ -8,9 +8,7 @@ import { withTenantSession } from '../scope/tenant-session';
 import { GeofenceZone } from './entities/geofence-zone.entity';
 import { zoneAppliesTo } from './geofence.service';
 import { insideZone, violates, ZoneKind, ZoneShape } from './geometry';
-import { telemetry } from '../telemetry/store/telemetry-store.factory';
-
-const store = telemetry;
+import { scopedTelemetry } from '../telemetry/store/scoped-telemetry';
 
 /** A position older than this is shown, but as stale: where it was, not where it is. */
 export const LIVE_POSITION_SECONDS = 15 * 60;
@@ -65,7 +63,9 @@ export class FleetStatusService {
   constructor(private readonly ds: DataSource) {}
 
   async status(scope: RequestScope, filter: { plantId?: string } = {}, now = new Date()): Promise<FleetStatus> {
-    return withTenantSession(this.ds, scope, async (m) => {
+    // The machines, sites, zones and claims in one transaction; the positions after it has
+    // committed (D67), so a GridDB read never holds a connection.
+    const { machines, plantById, zoneRows, claims } = await withTenantSession(this.ds, scope, async (m) => {
       const machineWhere: Record<string, unknown> = { tenantId: scope.tenantId };
       if (filter.plantId) machineWhere.plantId = filter.plantId;
       if (scope.equipmentIds !== undefined) machineWhere.externalId = In([...scope.equipmentIds]);
@@ -87,55 +87,57 @@ export class FleetStatusService {
           WHERE tenant_id = $1 AND state = 'assigned' AND equipment_external_id = ANY($2::text[])`,
         [scope.tenantId, machines.map((e) => e.externalId)],
       ) : [];
-      const latest: { imei: string; signal: string; value: number; at: Date }[] = claims.length ? await store.latestPositions(
-        m, scope.tenantId, claims.map((c) => c.imei), new Date(now.getTime() - POSITION_LOOKBACK_HOURS * 3_600_000), now,
+      return { machines, plantById, zoneRows, claims };
+    });
+    const latest: { imei: string; signal: string; value: number; at: Date }[] = claims.length
+      ? await scopedTelemetry(this.ds, scope).latestPositions(
+        claims.map((c) => c.imei), new Date(now.getTime() - POSITION_LOOKBACK_HOURS * 3_600_000), now,
       ) : [];
 
-      const zones = new Map<string, FleetZone>();
-      const out: FleetMachineStatus[] = machines.map((e) => {
-        const plant = e.plantId ? plantById.get(e.plantId) ?? null : null;
-        const applied: FleetZone[] = [];
-        if (plant?.boundary) {
-          applied.push({
-            key: `site:${plant.id}`, id: null, source: 'site-boundary', code: `site:${plant.code}`, name: plant.name,
-            kind: 'allowed', shape: plant.boundary, appliesTo: 'plant',
-          });
-        }
-        for (const z of zoneRows.filter((r) => zoneAppliesTo(r, e) && visibleZone(scope, r))) {
-          applied.push({ key: `zone:${z.id}`, id: z.id, source: 'zone', code: z.code, name: z.name, kind: z.kind, shape: z.shape, appliesTo: z.appliesTo });
-        }
-        for (const z of applied) zones.set(z.key, z);
+    const zones = new Map<string, FleetZone>();
+    const out: FleetMachineStatus[] = machines.map((e) => {
+      const plant = e.plantId ? plantById.get(e.plantId) ?? null : null;
+      const applied: FleetZone[] = [];
+      if (plant?.boundary) {
+        applied.push({
+          key: `site:${plant.id}`, id: null, source: 'site-boundary', code: `site:${plant.code}`, name: plant.name,
+          kind: 'allowed', shape: plant.boundary, appliesTo: 'plant',
+        });
+      }
+      for (const z of zoneRows.filter((r) => zoneAppliesTo(r, e) && visibleZone(scope, r))) {
+        applied.push({ key: `zone:${z.id}`, id: z.id, source: 'zone', code: z.code, name: z.name, kind: z.kind, shape: z.shape, appliesTo: z.appliesTo });
+      }
+      for (const z of applied) zones.set(z.key, z);
 
-        const position = freshestPosition(claims.filter((c) => c.externalId === e.externalId).map((c) => c.imei), latest, now);
-        const checks = position
-          ? applied.map((z) => {
-            const inside = insideZone(z.shape, [position.lng, position.lat]);
-            return { key: z.key, inside, violation: violates(z.kind, inside) };
-          })
-          : [];
-        return {
-          sourceSystem: e.sourceSystem, externalId: e.externalId, name: e.name,
-          site: plant ? { id: plant.id, code: plant.code, name: plant.name } : null,
-          position,
-          positionStatus: !position ? 'none' : position.ageSeconds <= LIVE_POSITION_SECONDS ? 'live' : 'stale',
-          zones: checks,
-          violating: checks.some((c) => c.violation),
-        };
-      });
-
+      const position = freshestPosition(claims.filter((c) => c.externalId === e.externalId).map((c) => c.imei), latest, now);
+      const checks = position
+        ? applied.map((z) => {
+          const inside = insideZone(z.shape, [position.lng, position.lat]);
+          return { key: z.key, inside, violation: violates(z.kind, inside) };
+        })
+        : [];
       return {
-        asOf: now.toISOString(),
-        zones: [...zones.values()],
-        machines: out,
-        summary: {
-          machines: out.length,
-          live: out.filter((s) => s.positionStatus === 'live').length,
-          stale: out.filter((s) => s.positionStatus === 'stale').length,
-          noPosition: out.filter((s) => s.positionStatus === 'none').length,
-          violating: out.filter((s) => s.violating).length,
-        },
+        sourceSystem: e.sourceSystem, externalId: e.externalId, name: e.name,
+        site: plant ? { id: plant.id, code: plant.code, name: plant.name } : null,
+        position,
+        positionStatus: !position ? 'none' : position.ageSeconds <= LIVE_POSITION_SECONDS ? 'live' : 'stale',
+        zones: checks,
+        violating: checks.some((c) => c.violation),
       };
     });
+
+    return {
+      asOf: now.toISOString(),
+      zones: [...zones.values()],
+      machines: out,
+      summary: {
+        machines: out.length,
+        live: out.filter((s) => s.positionStatus === 'live').length,
+        stale: out.filter((s) => s.positionStatus === 'stale').length,
+        noPosition: out.filter((s) => s.positionStatus === 'none').length,
+        violating: out.filter((s) => s.violating).length,
+      },
+    };
   }
 }
 
