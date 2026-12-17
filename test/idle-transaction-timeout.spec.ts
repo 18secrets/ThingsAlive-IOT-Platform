@@ -23,7 +23,7 @@ describeDb('idle-in-transaction timeout', () => {
     await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
     await owner.runMigrations({ transaction: 'all' });
     app = await createAppDataSource();
-    short = await new DataSource(dataSourceOptions(TEST_DB as never, { idleInTransactionTimeoutMs: 300 })).initialize();
+    short = await new DataSource(dataSourceOptions(TEST_DB as never, { idleInTransactionTimeoutMs: 1_000 })).initialize();
   }, 30_000);
 
   afterAll(async () => {
@@ -40,17 +40,18 @@ describeDb('idle-in-transaction timeout', () => {
   it('ends a transaction that stops sending statements', async () => {
     await expect(short.transaction(async (m) => {
       await m.query(`SELECT 1`);
-      await sleep(1_000);
+      await sleep(3_000);
       await m.query(`SELECT 1`);
     })).rejects.toThrow();
   });
 
   it('leaves alone a transaction that runs longer than the limit but keeps querying', async () => {
-    // Six statements 150 ms apart: 900 ms in all, three times the limit, no gap over it.
+    // Ten statements 300 ms apart: three seconds in all, three times the limit, and no
+    // gap within reach of it even on a loaded CI runner.
     await expect(short.transaction(async (m) => {
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 10; i++) {
         await m.query(`SELECT 1`);
-        await sleep(150);
+        await sleep(300);
       }
       return (await m.query(`SELECT 2 AS two`))[0].two;
     })).resolves.toBe(2);
@@ -59,7 +60,7 @@ describeDb('idle-in-transaction timeout', () => {
   it('still serves the next request after a session was ended', async () => {
     await expect(short.transaction(async (m) => {
       await m.query(`SELECT 1`);
-      await sleep(1_000);
+      await sleep(3_000);
       await m.query(`SELECT 1`);
     })).rejects.toThrow();
     expect((await short.query(`SELECT 3 AS three`))[0].three).toBe(3);
