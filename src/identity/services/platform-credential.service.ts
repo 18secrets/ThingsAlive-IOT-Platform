@@ -74,7 +74,11 @@ export class PlatformCredentialService {
     // tenant in scope, the same reason CredentialService.signIn spans tenants too.
     const outcome = await runTenantSpanning(this.ds, 'platform sign-in', async (m) => {
       const repo = m.getRepository(PlatformUser);
-      const user = await repo.findOne({ where: { email: normalised } });
+      // Locked, because the count below is read, changed and written back. Two wrong
+      // passwords at once would otherwise both read the same count and both write it plus
+      // one: an attacker firing in parallel gets guesses the lockout never counts. The
+      // async password check made that window a quarter of a second wide.
+      const user = await repo.findOne({ where: { email: normalised }, lock: { mode: 'pessimistic_write' } });
 
       if (!user) {
         await this.record(m, 'login.failed', { emailAttempted: normalised, ctx, detail: 'no such address' });
@@ -87,7 +91,7 @@ export class PlatformCredentialService {
         return refuse(`Too many failed attempts. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`);
       }
 
-      if (!this.passwords.verify(password, user.passwordHash)) {
+      if (!(await this.passwords.check(password, user.passwordHash))) {
         user.failedAttempts = (user.failedAttempts ?? 0) + 1;
         if (user.failedAttempts >= MAX_FAILURES) {
           user.lockedUntil = new Date(now.getTime() + LOCKOUT_MINUTES * 60_000);
@@ -195,7 +199,7 @@ export class PlatformCredentialService {
       if (user.status === 'suspended') {
         throw new UnauthorizedException('This account has been suspended.');
       }
-      if (!this.passwords.verify(currentPassword, user.passwordHash)) {
+      if (!(await this.passwords.check(currentPassword, user.passwordHash))) {
         throw new UnauthorizedException('Current password is incorrect.');
       }
 
@@ -387,7 +391,7 @@ export class PlatformCredentialService {
       const repo = m.getRepository(PlatformUser);
       const user = await repo.findOne({ where: { id: platformUserId } });
       if (!user) throw new UnauthorizedException('Account not found.');
-      if (!this.passwords.verify(currentPassword, user.passwordHash)) {
+      if (!(await this.passwords.check(currentPassword, user.passwordHash))) {
         throw new BadRequestException('Current password is incorrect.');
       }
 

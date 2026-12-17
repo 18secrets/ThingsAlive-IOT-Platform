@@ -189,24 +189,79 @@ export interface ExpiryStore extends BackfillStore, SeriesBackend {
   trim?(key: SeriesKey, month: Date, before: Date): Promise<number>;
 }
 
+/**
+ * How long one GridDB call may take before the store stops waiting for it.
+ *
+ * griddb-node-api takes no timeout of its own, and a connection to a GridDB that has been
+ * redeployed onto a new address is not refused: the old peer is simply gone, and a call on
+ * it waits for as long as the kernel keeps retransmitting. On 16 Dec 2026 that was every
+ * call, each holding its caller's Postgres transaction, until the API stopped answering
+ * anything at all. Fifteen seconds is far longer than any read the platform makes and
+ * still inside the 30 the Railway edge gives a request.
+ */
+export const CALL_TIMEOUT_MS = 15_000;
+
+/**
+ * How many calls may be left hanging before the store refuses new ones outright.
+ *
+ * The client runs each call on libuv's thread pool, four threads unless the process says
+ * otherwise, and that pool is also where Postgres password authentication and DNS lookups
+ * run. A call that has timed out on our side is still occupying its thread. Letting a
+ * third and fourth join it is how a GridDB outage became a Postgres one: new database
+ * connections could not finish logging in (16 Dec 2026, "canceling authentication due to
+ * timeout"). Two leaves half the pool to everything else.
+ */
+export const MAX_HANGING_CALLS = 2;
+
+/** Seams for the spec: the client and the address lookup, and the two limits above. */
+export interface GridDbClientOptions {
+  callTimeoutMs?: number;
+  maxHangingCalls?: number;
+  loadClient?: () => GsModule;
+  lookupIpv4?: (host: string) => Promise<string>;
+}
+
+function loadGriddbNodeApi(): GsModule {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('griddb-node-api') as GsModule;
+  } catch (err) {
+    throw new Error(`griddb-node-api is not installed in this image (${(err as Error).message})`);
+  }
+}
+
+// IPv4 on purpose. Railway's private DNS answers with both families, GridDB binds only
+// the IPv4 address it advertises, and the C client may pick IPv6 first and be refused.
+const lookupIpv4 = async (host: string): Promise<string> => (await dns.lookup(host, { family: 4 })).address;
+
 export class GridDbTelemetryStore implements ExpiryStore {
   private store: GsStore | null = null;
   private gs: GsModule | null = null;
+  /**
+   * Which connection is current. A failure only drops the connection it happened on: a
+   * call that hung on the old address and fails minutes later must not throw away the
+   * good connection opened since.
+   */
+  private generation = 0;
+  private hanging = 0;
+  private readonly callTimeoutMs: number;
+  private readonly maxHangingCalls: number;
+  private readonly loadClient: () => GsModule;
+  private readonly lookupIpv4: (host: string) => Promise<string>;
 
-  constructor(private readonly cfg: GridDbConfig) {}
+  constructor(private readonly cfg: GridDbConfig, options: GridDbClientOptions = {}) {
+    this.callTimeoutMs = options.callTimeoutMs ?? CALL_TIMEOUT_MS;
+    this.maxHangingCalls = options.maxHangingCalls ?? MAX_HANGING_CALLS;
+    this.loadClient = options.loadClient ?? loadGriddbNodeApi;
+    this.lookupIpv4 = options.lookupIpv4 ?? lookupIpv4;
+  }
 
   private async open(): Promise<{ gs: GsModule; store: GsStore }> {
     if (this.gs && this.store) return { gs: this.gs, store: this.store };
-    let gs: GsModule;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      gs = require('griddb-node-api') as GsModule;
-    } catch (err) {
-      throw new Error(`griddb-node-api is not installed in this image (${(err as Error).message})`);
-    }
-    // IPv4 on purpose. Railway's private DNS answers with both families, GridDB binds only
-    // the IPv4 address it advertises, and the C client may pick IPv6 first and be refused.
-    const { address } = await dns.lookup(this.cfg.host, { family: 4 });
+    const gs = this.loadClient();
+    // Looked up again on every reconnect, never kept: the address is exactly what a
+    // GridDB redeploy changes.
+    const address = await this.lookupIpv4(this.cfg.host);
     this.store = gs.StoreFactory.getInstance().getStore({
       notificationMember: `${address}:${this.cfg.port}`,
       clusterName: this.cfg.clusterName,
@@ -217,14 +272,49 @@ export class GridDbTelemetryStore implements ExpiryStore {
     return { gs, store: this.store };
   }
 
-  /** Dropped after a failure, so the next pass re-resolves an address that may have moved. */
+  /** Dropped after a failure, so the next call re-resolves an address that may have moved. */
   reset(): void {
     this.store = null;
+    this.generation++;
+  }
+
+  /**
+   * Every GridDB call goes through here. A call that fails, or does not answer within the
+   * timeout, drops the connection it was made on; the next call opens a new one. A call
+   * that timed out may still finish later, a write included, so its caller is told it
+   * failed while GridDB may hold the rows: the same window `put` already documents for a
+   * transaction that rolls back after GridDB committed.
+   */
+  private run<T>(what: string, op: (client: { gs: GsModule; store: GsStore }) => Promise<T>): Promise<T> {
+    if (this.hanging >= this.maxHangingCalls) {
+      return Promise.reject(new Error(
+        `GridDB is not answering: ${this.hanging} earlier calls are still waiting, so ${what} is refused rather than queued behind them`));
+    }
+    const generation = this.generation;
+    const dropIfCurrent = () => { if (this.generation === generation) this.reset(); };
+    return new Promise<T>((resolve, reject) => {
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        this.hanging++;
+        dropIfCurrent();
+        reject(new Error(`GridDB did not answer ${what} within ${this.callTimeoutMs} ms`));
+      }, this.callTimeoutMs);
+      const settle = (fn: () => void) => {
+        clearTimeout(timer);
+        // Its caller has already been told; all that is left is to give the slot back.
+        if (timedOut) this.hanging--;
+        else fn();
+      };
+      this.open().then(op).then(
+        (value) => settle(() => resolve(value)),
+        (err) => settle(() => { dropIfCurrent(); reject(err); }),
+      );
+    });
   }
 
   async ping(): Promise<void> {
-    const { store } = await this.open();
-    await store.getContainer('tr_mirror_probe');
+    await this.run('a ping', ({ store }) => store.getContainer('tr_mirror_probe'));
   }
 
   async write(readings: MirrorReading[]): Promise<number> {
@@ -273,26 +363,27 @@ export class GridDbTelemetryStore implements ExpiryStore {
     return total;
   }
 
-  private async countIn(name: string, before: Date): Promise<number> {
-    const { gs, store } = await this.open();
-    const c = await store.getContainer(name);
-    if (!c) return 0;
-    const rs = await c.query(`select count(*) where source_timestamp < TO_TIMESTAMP_MS(${before.getTime()})`).fetch();
-    // An aggregate comes back as an object answering get(type), not as a row array
-    // (checked against GridDB 5.6 with griddb-node-api 0.8.6).
-    const agg = rs.next() as unknown as { get(t: unknown): number | bigint };
-    return Number(agg.get(gs.Type.LONG));
+  private countIn(name: string, before: Date): Promise<number> {
+    return this.run(`a count of ${name}`, async ({ gs, store }) => {
+      const c = await store.getContainer(name);
+      if (!c) return 0;
+      const rs = await c.query(`select count(*) where source_timestamp < TO_TIMESTAMP_MS(${before.getTime()})`).fetch();
+      // An aggregate comes back as an object answering get(type), not as a row array
+      // (checked against GridDB 5.6 with griddb-node-api 0.8.6).
+      const agg = rs.next() as unknown as { get(t: unknown): number | bigint };
+      return Number(agg.get(gs.Type.LONG));
+    });
   }
 
   async drop(key: SeriesKey, month: Date): Promise<void> {
-    const { store } = await this.open();
     for (const { name } of monthContainers(key, month)) {
-      if (await store.getContainer(name)) await store.dropContainer(name);
+      await this.run(`a drop of ${name}`, async ({ store }) => {
+        if (await store.getContainer(name)) await store.dropContainer(name);
+      });
     }
   }
 
   async trim(key: SeriesKey, month: Date, before: Date): Promise<number> {
-    const { store } = await this.open();
     if (isDailySeries(key.signal) && utcDay(before).getTime() !== before.getTime()) {
       throw new Error(`a per-second series is trimmed at a day's start, not at ${before.toISOString()}`);
     }
@@ -305,18 +396,20 @@ export class GridDbTelemetryStore implements ExpiryStore {
       // A container wholly before the edge goes in one call; only a month container the
       // edge falls inside is trimmed row by row (a day of a minute series: 1,440 calls).
       if (end <= before.getTime()) {
-        await store.dropContainer(c.name);
+        await this.run(`a drop of ${c.name}`, ({ store }) => store.dropContainer(c.name));
         removed += held;
         continue;
       }
-      const con = await store.getContainer(c.name);
+      const con = await this.run(`a lookup of ${c.name}`, ({ store }) => store.getContainer(c.name));
       if (!con) continue;
       const rows = await this.selectIn(c.name,
         `select * where source_timestamp < TO_TIMESTAMP_MS(${before.getTime()}) order by source_timestamp asc`);
       con.setAutoCommit(false);
       try {
-        for (const r of rows) await con.remove(r.at);
-        await con.commit();
+        // Each call timed on its own: a day of a minute series is 1,440 of them, and the
+        // timeout is for a call that never answers, not for a long loop of quick ones.
+        for (const r of rows) await this.run(`a removal from ${c.name}`, () => con.remove(r.at));
+        await this.run(`a commit of ${c.name}`, () => con.commit());
       } catch (err) {
         await con.abort().catch(() => undefined);
         throw err;
@@ -336,23 +429,27 @@ export class GridDbTelemetryStore implements ExpiryStore {
     return rows;
   }
 
-  private async selectIn(name: string, tql: string): Promise<SeriesRow[]> {
-    const { store } = await this.open();
+  private selectIn(name: string, tql: string): Promise<SeriesRow[]> {
     // Only numbers reach the TQL above, and the name is built by containerName, which
     // refuses anything outside [A-Za-z0-9_-]: there is nothing a caller can inject.
-    const c = await store.getContainer(name);
-    if (!c) return [];
-    const rs = await c.query(tql).fetch();
-    const rows: SeriesRow[] = [];
-    while (rs.hasNext()) {
-      const [at, value, unit, receivedAt, source] = rs.next() as [Date, number, string | null, Date, string];
-      rows.push({ at: new Date(at), value: Number(value), unit: unit ?? null, receivedAt: new Date(receivedAt), source });
-    }
-    return rows;
+    return this.run(`a read of ${name}`, async ({ store }) => {
+      const c = await store.getContainer(name);
+      if (!c) return [];
+      const rs = await c.query(tql).fetch();
+      const rows: SeriesRow[] = [];
+      while (rs.hasNext()) {
+        const [at, value, unit, receivedAt, source] = rs.next() as [Date, number, string | null, Date, string];
+        rows.push({ at: new Date(at), value: Number(value), unit: unit ?? null, receivedAt: new Date(receivedAt), source });
+      }
+      return rows;
+    });
   }
 
-  private async writeContainer(name: string, rows: MirrorReading[]): Promise<number> {
-    const { gs, store } = await this.open();
+  private writeContainer(name: string, rows: MirrorReading[]): Promise<number> {
+    return this.run(`a write to ${name}`, (client) => this.writeRows(client, name, rows));
+  }
+
+  private async writeRows({ gs, store }: { gs: GsModule; store: GsStore }, name: string, rows: MirrorReading[]): Promise<number> {
     const info = new gs.ContainerInfo({
       name,
       columnInfoList: [

@@ -221,7 +221,11 @@ export class CredentialService {
 
     const outcome = await runTenantSpanning<Outcome<SignInResult>>(this.ds, 'sign-in', async (m) => {
       const repo = m.getRepository(AppUser);
-      const user = await repo.findOne({ where: { email: normalised } });
+      // Locked, because the count below is read, changed and written back. Two wrong
+      // passwords at once would otherwise both read the same count and both write it plus
+      // one: an attacker firing in parallel gets guesses the lockout never counts. The
+      // async password check made that window a quarter of a second wide.
+      const user = await repo.findOne({ where: { email: normalised }, lock: { mode: 'pessimistic_write' } });
 
       if (!user) {
         // Recorded with no tenant and no user: an address nobody has is precisely the
@@ -245,7 +249,7 @@ export class CredentialService {
         );
       }
 
-      if (!this.passwords.verify(password, user.passwordHash)) {
+      if (!(await this.passwords.check(password, user.passwordHash))) {
         user.failedAttempts = (user.failedAttempts ?? 0) + 1;
         if (user.failedAttempts >= MAX_FAILURES) {
           user.lockedUntil = new Date(now.getTime() + LOCKOUT_MINUTES * 60_000);
@@ -457,7 +461,7 @@ export class CredentialService {
       const repo = m.getRepository(AppUser);
       const user = await repo.findOne({ where: { id: scope.userId } });
       if (!user) throw new UnauthorizedException('Account not found.');
-      if (!this.passwords.verify(currentPassword, user.passwordHash)) {
+      if (!(await this.passwords.check(currentPassword, user.passwordHash))) {
         throw new BadRequestException('Current password is incorrect.');
       }
 

@@ -13,3 +13,5 @@ COPY package.json package-lock.json* ./
 # build always fails; it ships a prebuilt N-API griddb.node, which is what we load.
 RUN npm install --no-audit --no-fund --ignore-scripts
 COPY *.js ./
+# Railway runs the image with no command of its own; compose's `run` overrides this.
+CMD ["node", "pdm-load.js"]
