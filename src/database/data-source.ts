@@ -243,7 +243,27 @@ export interface DataSourceChoices {
    * protecting only the code that was already filtering correctly.
    */
   appRole?: string | null;
+  /** For the spec only: production always takes `IDLE_IN_TRANSACTION_TIMEOUT_MS`. */
+  idleInTransactionTimeoutMs?: number;
 }
+
+/**
+ * How long Postgres lets an application session sit inside a transaction without sending
+ * a statement before it ends the session.
+ *
+ * A backstop, not a budget. On 17 Dec 2026 six API sessions sat idle in transaction from
+ * 01:13 until the API was restarted, each waiting on a GridDB that had moved, and the pool
+ * had nothing left to give a login. A timeout ends a session like that without a restart.
+ * It is fifteen minutes because some work is idle in transaction on purpose, for minutes:
+ * a Vani answer waits on up to five Gemini rounds holding its lock, the GridDB expiry
+ * counts and drops a whole month between two statements, and an alert email goes out per
+ * recipient inside the outbox transaction. None of those comes near fifteen; a session
+ * that does is not working, it is stuck.
+ *
+ * Postgres measures the gap between statements, not the length of the transaction, so a
+ * long transaction that keeps querying is never touched.
+ */
+export const IDLE_IN_TRANSACTION_TIMEOUT_MS = 15 * 60_000;
 
 export function dataSourceOptions(
   env = process.env,
@@ -277,7 +297,18 @@ export function dataSourceOptions(
     // connection. If the role does not exist the service refuses to connect, which is
     // the right failure: migrations create it, and a silent fall back to the login
     // user would look healthy while enforcing nothing.
-    ...(appRole ? { extra: { options: `-c role=${appRole}` } } : {}),
+    //
+    // The idle-in-transaction timeout rides on the same startup parameter, and for the
+    // same reason it is not `ALTER ROLE ta_app SET ...`: a role's own settings apply only
+    // to the role a session logs in as, and these sessions log in as the owner and become
+    // `ta_app` here. The migration pool is left alone: it has no role parameter, and a
+    // migration is not a request anybody is waiting on.
+    ...(appRole ? {
+      extra: {
+        options: `-c role=${appRole} -c idle_in_transaction_session_timeout=`
+          + `${choices.idleInTransactionTimeoutMs ?? IDLE_IN_TRANSACTION_TIMEOUT_MS}`,
+      },
+    } : {}),
   };
 }
 
