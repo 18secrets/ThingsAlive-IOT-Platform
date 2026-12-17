@@ -6,7 +6,6 @@ import { readFuelFigures } from '../../catalog/services/class-fuel-figures';
 import { SIGNALS } from '../../common/signals';
 import { EquipmentProfile } from '../../equipment/equipment-profile.entity';
 import { chainForEquipment, resolveParameters } from '../../parameters/services/parameter-resolution';
-import { withTenantSession } from '../../scope/tenant-session';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { SignalBindingVersion } from '../../signal-binding/entities/signal-binding-version.entity';
 import { bindingSegments, boundImeis, overlapping } from '../../signal-binding/services/signal-binding.service';
@@ -17,7 +16,7 @@ import {
   detectBreakdowns, FactorState, fuelBurned, oeeOf, overlapMinutes, performanceOf, qualityOf, Readiness,
   Sample, subtract,
 } from './oee';
-import { telemetry } from '../../telemetry/store/telemetry-store.factory';
+import { TenantReads, tenantReads } from '../../telemetry/store/scoped-telemetry';
 
 /** A named calendar window, or `range`: the from/to someone picked (test report P3-D4). */
 export type OeeWindow = 'day' | 'week' | 'month' | 'range';
@@ -140,8 +139,6 @@ const SCOPE_NAME: Record<string, ParameterSource> = {
  */
 @Injectable()
 export class OeeService {
-  private readonly reader = telemetry;
-
   constructor(private readonly ds: DataSource) {}
 
   async forEquipment(
@@ -152,16 +149,16 @@ export class OeeService {
       throw new NotFoundException('No such equipment in this account.');
     }
     const bounds = boundsOf(period, at, now);
-    return withTenantSession(this.ds, scope, async (m) => {
-      const profile = await this.profile(m, scope.tenantId, ref);
-      const result = await this.measure(m, scope.tenantId, profile, labelOf(period), bounds, now);
-      // The rows Performance counted, read in the same transaction over the same bounds.
-      // A second request for the list re-ran detection and could land after the count,
-      // or fail on its own, leaving "7 breakdowns" above "none recorded".
-      const breakdowns = result.performance.breakdownCount > 0
-        ? await this.eventsIn(m, scope.tenantId, profile, bounds.from, bounds.to) : [];
-      return { ...result, breakdowns };
-    });
+    // D67: short transactions for the database work, none while telemetry is read.
+    const reads = tenantReads(this.ds, scope.tenantId);
+    const profile = await reads.run((m) => this.profile(m, scope.tenantId, ref));
+    const { result, events } = await this.measure(reads, scope.tenantId, profile, labelOf(period), bounds, now);
+    // The very rows Performance counted, not a second read of them. A second request for
+    // the list re-ran detection and could land after the count, or fail on its own,
+    // leaving "7 breakdowns" above "none recorded"; one transaction fixed that until D67
+    // split it, and handing the counted rows over keeps it fixed without one.
+    const breakdowns = result.performance.breakdownCount > 0 ? events : [];
+    return { ...result, breakdowns };
   }
 
   async breakdowns(
@@ -171,11 +168,10 @@ export class OeeService {
     if (scope.equipmentIds !== undefined && !scope.equipmentIds.includes(ref.externalId)) {
       throw new NotFoundException('No such equipment in this account.');
     }
-    return withTenantSession(this.ds, scope, async (m) => {
-      const profile = await this.profile(m, scope.tenantId, ref);
-      await this.detect(m, scope.tenantId, profile, from, now);
-      return this.eventsIn(m, scope.tenantId, profile, from, to);
-    });
+    const reads = tenantReads(this.ds, scope.tenantId);
+    const profile = await reads.run((m) => this.profile(m, scope.tenantId, ref));
+    await this.detect(reads, scope.tenantId, profile, from, now);
+    return reads.run((m) => this.eventsIn(m, scope.tenantId, profile, from, to));
   }
 
   /**
@@ -186,43 +182,43 @@ export class OeeService {
   async forSite(scope: RequestScope, plantId: string, period: OeePeriod, at: Date, now: Date = new Date()): Promise<SiteOee> {
     const bounds = boundsOf(period, at, now);
     const window = labelOf(period);
-    return withTenantSession(this.ds, scope, async (m) => {
+    const reads = tenantReads(this.ds, scope.tenantId);
+    const profiles = await reads.run((m) => {
       const qb = m.getRepository(EquipmentProfile).createQueryBuilder('e')
         .where('e.tenant_id = :tenantId', { tenantId: scope.tenantId })
         .andWhere('e.plant_id = :plantId', { plantId })
         .andWhere(`e.status = 'active'`);
       if (scope.equipmentIds !== undefined) qb.andWhere('e.external_id = ANY(:ids)', { ids: [...scope.equipmentIds] });
-      const profiles = await qb.orderBy('e.external_id', 'ASC').getMany();
-
-      const machines: SiteOee['machines'] = [];
-      for (const p of profiles) {
-        const result = await this.measure(m, scope.tenantId, p, window, bounds, now);
-        machines.push({ sourceSystem: p.sourceSystem, externalId: p.externalId, ...result });
-      }
-      const ready = machines.filter((x) => x.oee.readiness === 'ready');
-      const excluded: Record<string, number> = {};
-      for (const x of machines.filter((y) => y.oee.readiness !== 'ready')) {
-        const reason = x.oee.reason ?? x.oee.readiness;
-        excluded[reason] = (excluded[reason] ?? 0) + 1;
-      }
-      const sum = (pick: (x: OeeResult) => number | null) => ready.reduce((s, x) => s + (pick(x) ?? 0), 0);
-      const scheduled = sum((x) => x.availability.scheduledMinutes);
-      const available = sum((x) => x.availability.availableMinutes);
-      const breakdown = sum((x) => x.performance.breakdownMinutes);
-      const nominal = sum((x) => x.quality.nominalFuel);
-      const actual = sum((x) => x.quality.actualFuel);
-      const r4 = (v: number) => Math.round(v * 10_000) / 10_000;
-      const availability = ready.length && scheduled > 0 ? r4(available / scheduled) : null;
-      const performance = ready.length && available > 0 ? r4(Math.max(0, 1 - breakdown / available)) : null;
-      const quality = ready.length && actual > 0 ? r4(Math.min(1, nominal / actual)) : null;
-      return {
-        window, from: bounds.from.toISOString(), to: bounds.to.toISOString(), daysCovered: bounds.daysCovered,
-        availability, performance, quality,
-        oee: availability !== null && performance !== null && quality !== null
-          ? r4(availability * performance * quality) : null,
-        machinesIncluded: ready.length, machinesExcluded: excluded, machines,
-      };
+      return qb.orderBy('e.external_id', 'ASC').getMany();
     });
+    const machines: SiteOee['machines'] = [];
+    for (const p of profiles) {
+      const { result } = await this.measure(reads, scope.tenantId, p, window, bounds, now);
+      machines.push({ sourceSystem: p.sourceSystem, externalId: p.externalId, ...result });
+    }
+    const ready = machines.filter((x) => x.oee.readiness === 'ready');
+    const excluded: Record<string, number> = {};
+    for (const x of machines.filter((y) => y.oee.readiness !== 'ready')) {
+      const reason = x.oee.reason ?? x.oee.readiness;
+      excluded[reason] = (excluded[reason] ?? 0) + 1;
+    }
+    const sum = (pick: (x: OeeResult) => number | null) => ready.reduce((s, x) => s + (pick(x) ?? 0), 0);
+    const scheduled = sum((x) => x.availability.scheduledMinutes);
+    const available = sum((x) => x.availability.availableMinutes);
+    const breakdown = sum((x) => x.performance.breakdownMinutes);
+    const nominal = sum((x) => x.quality.nominalFuel);
+    const actual = sum((x) => x.quality.actualFuel);
+    const r4 = (v: number) => Math.round(v * 10_000) / 10_000;
+    const availability = ready.length && scheduled > 0 ? r4(available / scheduled) : null;
+    const performance = ready.length && available > 0 ? r4(Math.max(0, 1 - breakdown / available)) : null;
+    const quality = ready.length && actual > 0 ? r4(Math.min(1, nominal / actual)) : null;
+    return {
+      window, from: bounds.from.toISOString(), to: bounds.to.toISOString(), daysCovered: bounds.daysCovered,
+      availability, performance, quality,
+      oee: availability !== null && performance !== null && quality !== null
+        ? r4(availability * performance * quality) : null,
+      machinesIncluded: ready.length, machinesExcluded: excluded, machines,
+    };
   }
 
   // ------------------------------------------------------------------------- inside
@@ -235,16 +231,19 @@ export class OeeService {
     return profile;
   }
 
+  /** The OEE, and the breakdown rows its Performance counted (empty when it counted none). */
   private async measure(
-    m: EntityManager, tenantId: string, profile: EquipmentProfile, window: OeeWindow,
+    reads: TenantReads, tenantId: string, profile: EquipmentProfile, window: OeeWindow,
     bounds: { from: Date; to: Date; daysCovered: number }, now: Date,
-  ): Promise<OeeResult> {
+  ): Promise<{ result: OeeResult; events: BreakdownEvent[] }> {
     const period = { from: bounds.from, to: bounds.to };
     const head = {
       window, from: bounds.from.toISOString(), to: bounds.to.toISOString(), daysCovered: bounds.daysCovered,
     };
-    const config = await this.configuration(m, tenantId, profile, bounds.to);
-    const shifts = await this.shifts(m, tenantId, profile);
+    const { config, shifts } = await reads.run(async (m) => ({
+      config: await this.configuration(m, tenantId, profile, bounds.to),
+      shifts: await this.shifts(m, tenantId, profile),
+    }));
     const emptyPerformance = {
       breakdownMinutes: 0, breakdownCount: 0, openBreakdown: false,
       thresholdMinutes: config.threshold.value, parameterSource: config.threshold.source,
@@ -265,18 +264,24 @@ export class OeeService {
     if (!shifts.length) {
       const none = refuse('not_configured', 'no_shift_schedule');
       return {
-        ...head,
-        availability: { ...none, scheduledMinutes: 0, availableMinutes: null },
-        performance: { ...none, ...emptyPerformance },
-        quality: { ...none, ...emptyQuality },
-        oee: none,
+        events: [],
+        result: {
+          ...head,
+          availability: { ...none, scheduledMinutes: 0, availableMinutes: null },
+          performance: { ...none, ...emptyPerformance },
+          quality: { ...none, ...emptyQuality },
+          oee: none,
+        },
       };
     }
 
     // ------------------------------------------------------------- availability
-    const imeis = await this.availabilityImeis(m, tenantId, profile, period);
-    const engine = await readEngineState(this.reader, m, tenantId, imeis, period);
-    const avail = computeAvailability(shifts, engine, period, await firstLoggerBoundAt(m, tenantId, profile));
+    const { imeis, firstBound } = await reads.run(async (m) => ({
+      imeis: await this.availabilityImeis(m, tenantId, profile, period),
+      firstBound: await firstLoggerBoundAt(m, tenantId, profile),
+    }));
+    const engine = await readEngineState(reads.telemetry, imeis, period);
+    const avail = computeAvailability(shifts, engine, period, firstBound);
     const scheduledMinutes = avail.scheduledHours * 60;
     const availableMinutes = avail.uptimeHours === null ? null : avail.uptimeHours * 60;
     const availability: OeeResult['availability'] = {
@@ -288,28 +293,34 @@ export class OeeService {
     if (avail.readiness !== 'ready') {
       const blocked = refuse(availability.readiness, avail.reason ?? 'no_readings');
       return {
-        ...head, availability,
-        performance: { ...blocked, ...emptyPerformance },
-        quality: { ...blocked, ...emptyQuality },
-        oee: oeeOf([availability]),
+        events: [],
+        result: {
+          ...head, availability,
+          performance: { ...blocked, ...emptyPerformance },
+          quality: { ...blocked, ...emptyQuality },
+          oee: oeeOf([availability]),
+        },
       };
     }
 
     // -------------------------------------------------------------- performance
     let performance: OeeResult['performance'];
     let breakdownIntervals: Interval[] = [];
+    let counted: BreakdownEvent[] = [];
     let breakdownMinutes = 0;
     if (!config.runningSignal || !config.availabilitySignal) {
       performance = { ...refuse('not_configured', 'parameter_not_set'), ...emptyPerformance };
     } else if (scheduledMinutes < config.threshold.value) {
       performance = { ...refuse('blocked', 'insufficient_coverage'), ...emptyPerformance };
     } else {
-      const bound = await this.boundSignals(m, tenantId, profile, [config.runningSignal, config.availabilitySignal], period);
+      const bound = await reads.run((m) =>
+        this.boundSignals(m, tenantId, profile, [config.runningSignal!, config.availabilitySignal!], period));
       if (!bound.has(config.runningSignal) || !bound.has(config.availabilitySignal)) {
         performance = { ...refuse('not_configured', 'unbound'), ...emptyPerformance };
       } else {
-        await this.detect(m, tenantId, profile, bounds.from, now, config, shifts);
-        const events = await this.eventsIn(m, tenantId, profile, bounds.from, bounds.to);
+        await this.detect(reads, tenantId, profile, bounds.from, now, config, shifts);
+        const events = await reads.run((m) => this.eventsIn(m, tenantId, profile, bounds.from, bounds.to));
+        counted = events;
         const windowSpan = { start: bounds.from.getTime(), end: bounds.to.getTime() };
         breakdownIntervals = events.map((e) => ({
           start: Math.max(e.startedAt.getTime(), windowSpan.start),
@@ -337,7 +348,7 @@ export class OeeService {
       // nothing to multiply the nominal by.
       quality = { ...refuse(performance.readiness, performance.reason ?? 'not_available'), ...emptyQuality };
     } else {
-      const fuel = await this.fuelBinding(m, tenantId, profile, period);
+      const fuel = await reads.run((m) => this.fuelBinding(m, tenantId, profile, period));
       if (!fuel) {
         quality = { ...refuse('not_configured', 'unbound'), ...emptyQuality };
       } else if (fuel.unit !== config.nominal.unit) {
@@ -346,7 +357,7 @@ export class OeeService {
           unit: `nominal ${config.nominal.unit}, ${FUEL_RATE_SIGNAL} ${fuel.unit ?? 'no unit'}`,
         };
       } else {
-        const rate = await this.readSamples(m, tenantId, profile, FUEL_RATE_SIGNAL, period.from, period.to);
+        const rate = await this.readSamples(reads, tenantId, profile, FUEL_RATE_SIGNAL, period.from, period.to);
         if (!rate.length) {
           quality = { ...refuse('blocked', 'stale'), ...emptyQuality };
         } else {
@@ -362,7 +373,10 @@ export class OeeService {
       }
     }
 
-    return { ...head, availability, performance, quality, oee: oeeOf([availability, performance, quality]) };
+    return {
+      events: counted,
+      result: { ...head, availability, performance, quality, oee: oeeOf([availability, performance, quality]) },
+    };
   }
 
   /**
@@ -448,13 +462,13 @@ export class OeeService {
   }
 
   private async readSamples(
-    m: EntityManager, tenantId: string, profile: EquipmentProfile, signal: string, from: Date, to: Date,
+    reads: TenantReads, tenantId: string, profile: EquipmentProfile, signal: string, from: Date, to: Date,
   ): Promise<Sample[]> {
     const segments = overlapping(
-      await bindingSegments(m, tenantId, profile, [signal], { by: 'signalKey', componentId: '' }), from, to,
+      await reads.run((m) => bindingSegments(m, tenantId, profile, [signal], { by: 'signalKey', componentId: '' })), from, to,
     );
-    const bySignal = await this.reader.readSegments(
-      m, tenantId, segments.map(({ signal: s, imei, from: f, to: t }) => ({ signal: s, imei, from: f, to: t })), from, to,
+    const bySignal = await reads.telemetry.readSegments(
+      segments.map(({ signal: s, imei, from: f, to: t }) => ({ signal: s, imei, from: f, to: t })), from, to,
     );
     return (bySignal.get(signal) ?? []).map((r) => ({ at: r.at.getTime(), value: r.value }));
   }
@@ -466,19 +480,20 @@ export class OeeService {
    * event once. The only update is an open event closing.
    */
   private async detect(
-    m: EntityManager, tenantId: string, profile: EquipmentProfile, from: Date, now: Date,
+    reads: TenantReads, tenantId: string, profile: EquipmentProfile, from: Date, now: Date,
     config?: Awaited<ReturnType<OeeService['configuration']>>, shifts?: EquipmentShift[],
   ): Promise<void> {
-    const cfg = config ?? await this.configuration(m, tenantId, profile, now);
+    const cfg = config ?? await reads.run((m) => this.configuration(m, tenantId, profile, now));
     if (!cfg.runningSignal || !cfg.availabilitySignal || cfg.idleBound === null) return;
-    const machineShifts = shifts ?? await this.shifts(m, tenantId, profile);
+    const machineShifts = shifts ?? await reads.run((m) => this.shifts(m, tenantId, profile));
     if (!machineShifts.length) return;
 
     const start = new Date(from.getTime() - DETECTION_LEAD_MS);
     const span = { from: start, to: now };
+    // Read with no transaction open (D67); written below in one that holds no wait.
     const [running, availability] = await Promise.all([
-      this.readSamples(m, tenantId, profile, cfg.runningSignal, start, now),
-      this.readSamples(m, tenantId, profile, cfg.availabilitySignal, start, now),
+      this.readSamples(reads, tenantId, profile, cfg.runningSignal, start, now),
+      this.readSamples(reads, tenantId, profile, cfg.availabilitySignal, start, now),
     ]);
     // The shifts' real bounds, not cut at now: the detector stops at `until` itself, and
     // needs to see whether the shift is still running then to call a run open.
@@ -491,39 +506,43 @@ export class OeeService {
     const shiftOf = (t: number) => machineShifts.find((s) =>
       scheduledIntervals([s], span).some((i) => t >= i.start && t < i.end))?.id ?? null;
 
-    for (const run of detect(cfg.threshold.value)) {
-      const closed = !run.open;
-      await m.query(
-        `INSERT INTO "breakdown_event"
-           ("tenant_id", "source_system", "external_id", "started_at", "ended_at", "duration_minutes",
-            "shift_id", "threshold_minutes", "detected_from")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-         ON CONFLICT ("tenant_id", "source_system", "external_id", "started_at") DO NOTHING`,
-        [
-          tenantId, profile.sourceSystem, profile.externalId, new Date(run.start),
-          closed ? new Date(run.end) : null, closed ? Math.floor((run.end - run.start) / MINUTE) : null,
-          shiftOf(run.start), cfg.threshold.value, JSON.stringify(run.detectedFrom),
-        ],
-      );
-    }
+    // The writes stay safe without the reads' transaction around them: a start already
+    // written is left alone, and only a row still open is closed.
+    await reads.run(async (m) => {
+      for (const run of detect(cfg.threshold.value)) {
+        const closed = !run.open;
+        await m.query(
+          `INSERT INTO "breakdown_event"
+             ("tenant_id", "source_system", "external_id", "started_at", "ended_at", "duration_minutes",
+              "shift_id", "threshold_minutes", "detected_from")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+           ON CONFLICT ("tenant_id", "source_system", "external_id", "started_at") DO NOTHING`,
+          [
+            tenantId, profile.sourceSystem, profile.externalId, new Date(run.start),
+            closed ? new Date(run.end) : null, closed ? Math.floor((run.end - run.start) / MINUTE) : null,
+            shiftOf(run.start), cfg.threshold.value, JSON.stringify(run.detectedFrom),
+          ],
+        );
+      }
 
-    // Close what was open and has since ended. Judged on every idle run, whatever its
-    // length: a row's own threshold decided it was a breakdown, and a later threshold
-    // change must not leave it counting to now forever.
-    const open = await m.getRepository(BreakdownEvent).find({
-      where: { tenantId, sourceSystem: profile.sourceSystem, externalId: profile.externalId, endedAt: IsNull() },
+      // Close what was open and has since ended. Judged on every idle run, whatever its
+      // length: a row's own threshold decided it was a breakdown, and a later threshold
+      // change must not leave it counting to now forever.
+      const open = await m.getRepository(BreakdownEvent).find({
+        where: { tenantId, sourceSystem: profile.sourceSystem, externalId: profile.externalId, endedAt: IsNull() },
+      });
+      if (!open.length) return;
+      const runs = detect(0);
+      for (const row of open) {
+        const run = runs.find((r) => r.start === row.startedAt.getTime());
+        if (!run || run.open) continue;
+        await m.query(
+          `UPDATE "breakdown_event" SET "ended_at" = $2, "duration_minutes" = $3
+            WHERE "id" = $1 AND "ended_at" IS NULL`,
+          [row.id, new Date(run.end), Math.max(row.thresholdMinutes, Math.floor((run.end - run.start) / MINUTE))],
+        );
+      }
     });
-    if (!open.length) return;
-    const runs = detect(0);
-    for (const row of open) {
-      const run = runs.find((r) => r.start === row.startedAt.getTime());
-      if (!run || run.open) continue;
-      await m.query(
-        `UPDATE "breakdown_event" SET "ended_at" = $2, "duration_minutes" = $3
-          WHERE "id" = $1 AND "ended_at" IS NULL`,
-        [row.id, new Date(run.end), Math.max(row.thresholdMinutes, Math.floor((run.end - run.start) / MINUTE))],
-      );
-    }
   }
 
   private eventsIn(m: EntityManager, tenantId: string, profile: EquipmentProfile, from: Date, to: Date) {

@@ -17,16 +17,16 @@ import { zoneAppliesTo } from '../../geofence/geofence.service';
 import { ZoneShape } from '../../geofence/geometry';
 import { chainForEquipment, resolveParameters } from '../../parameters/services/parameter-resolution';
 import { withTenantSession } from '../../scope/tenant-session';
+import { TenantReads, tenantReads, withinTransaction } from '../../telemetry/store/scoped-telemetry';
 import { BindingSegment, bindingSegments, overlapping, SignalBindingService } from '../../signal-binding/services/signal-binding.service';
 import { classifyFreshness, DEFAULT_STALE_AFTER_SECONDS, resolveStaleAfterSeconds } from '../../signal-binding/services/signal-freshness';
 import { WorkOrder } from '../../work/entities/work-order.entity';
 import { Coverage, EquipmentRef, KpiEnvelope, Readiness, Reason, SeriesPoint } from '../types';
 import { BucketAggregate, TelemetrySegment } from '../../telemetry/store/telemetry-store';
-import { loadOperatingGate } from './operating-gate';
+import { loadOperatingGate, loadOperatingGateWith } from './operating-gate';
 import { EquipmentShift } from '../../shift/entities/equipment-shift.entity';
 import { scheduledIntervals } from '../../utilization/services/availability';
 import { MAX_BUCKETS_OVERRIDE, pickBucketSeconds } from './bucketing';
-import { telemetry } from '../../telemetry/store/telemetry-store.factory';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -83,34 +83,31 @@ type EvalResult =
  */
 @Injectable()
 export class KpiEvaluatorService {
-  private readonly reader = telemetry;
-
   constructor(
     private readonly ds: DataSource,
     private readonly signalBindings: SignalBindingService,
   ) {}
 
   async evaluateAll(scope: RequestScope, equipment: EquipmentRef, at: Date = new Date()): Promise<KpiEnvelope[]> {
-    return withTenantSession(this.ds, scope, async (m) => {
-      const { formulas, profile } = await this.loadFormulas(m, scope.tenantId, equipment);
-      if (!formulas.length) return [];
-      return this.evaluateBatch(m, scope.tenantId, equipment, profile, formulas, formulas, at);
-    });
+    // D67: short transactions for the database work, none while telemetry is read.
+    const reads = tenantReads(this.ds, scope.tenantId);
+    const { formulas, profile } = await reads.run((m) => this.loadFormulas(m, scope.tenantId, equipment));
+    if (!formulas.length) return [];
+    return this.evaluateBatch(reads, scope.tenantId, equipment, profile, formulas, formulas, at);
   }
 
   async evaluateOne(
     scope: RequestScope, equipment: EquipmentRef, formulaKey: string,
     at: Date = new Date(), explicitWindow?: Window,
   ): Promise<KpiEnvelope> {
-    return withTenantSession(this.ds, scope, async (m) => {
-      const { formulas, profile } = await this.loadFormulas(m, scope.tenantId, equipment);
-      const target = formulas.find((f) => f.formulaKey === formulaKey);
-      if (!target) throw new NotFoundException(`No KPI "${formulaKey}" on this equipment's class.`);
-      const [envelope] = await this.evaluateBatch(
-        m, scope.tenantId, equipment, profile, formulas, [target], at, explicitWindow,
-      );
-      return envelope;
-    });
+    const reads = tenantReads(this.ds, scope.tenantId);
+    const { formulas, profile } = await reads.run((m) => this.loadFormulas(m, scope.tenantId, equipment));
+    const target = formulas.find((f) => f.formulaKey === formulaKey);
+    if (!target) throw new NotFoundException(`No KPI "${formulaKey}" on this equipment's class.`);
+    const [envelope] = await this.evaluateBatch(
+      reads, scope.tenantId, equipment, profile, formulas, [target], at, explicitWindow,
+    );
+    return envelope;
   }
 
   /**
@@ -121,20 +118,19 @@ export class KpiEvaluatorService {
   async evaluateKeys(
     scope: RequestScope, equipment: EquipmentRef, formulaKeys: string[], at: Date = new Date(),
   ): Promise<Map<string, KpiEnvelope>> {
-    return withTenantSession(this.ds, scope, async (m) => {
-      const { formulas, profile } = await this.loadFormulas(m, scope.tenantId, equipment);
-      const wanted = new Set(formulaKeys);
-      const targets = formulas.filter((f) => wanted.has(f.formulaKey));
-      if (!targets.length) return new Map();
-      const envelopes = await this.evaluateBatch(m, scope.tenantId, equipment, profile, formulas, targets, at);
-      return new Map(envelopes.map((e) => [e.formulaKey, e]));
-    });
+    const reads = tenantReads(this.ds, scope.tenantId);
+    const { formulas, profile } = await reads.run((m) => this.loadFormulas(m, scope.tenantId, equipment));
+    const wanted = new Set(formulaKeys);
+    const targets = formulas.filter((f) => wanted.has(f.formulaKey));
+    if (!targets.length) return new Map();
+    const envelopes = await this.evaluateBatch(reads, scope.tenantId, equipment, profile, formulas, targets, at);
+    return new Map(envelopes.map((e) => [e.formulaKey, e]));
   }
 
   /** The operating periods a baseline on this machine learns from (task QFIX-BASELINE).
    * Public so the claim that it agrees with Availability can be checked, not assumed. */
   async operatingPeriods(scope: RequestScope, equipment: EquipmentRef, from: Date, to: Date): Promise<OperatingGate> {
-    return withTenantSession(this.ds, scope, (m) => this.loadOperatingGate(m, scope.tenantId, equipment, from, to));
+    return loadOperatingGateWith(tenantReads(this.ds, scope.tenantId), scope.tenantId, equipment, from, to);
   }
 
   /**
@@ -151,7 +147,8 @@ export class KpiEvaluatorService {
     const { formulas, profile } = await this.loadFormulas(m, tenantId, equipment);
     const siblings = formulas.filter((f) => f.formulaKey !== candidate.formulaKey);
     siblings.push(candidate);
-    const [envelope] = await this.evaluateBatch(m, tenantId, equipment, profile, siblings, [candidate], at);
+    // Inside the caller's transaction still: the proposal flow holds one (a later D67 step).
+    const [envelope] = await this.evaluateBatch(withinTransaction(m, tenantId), tenantId, equipment, profile, siblings, [candidate], at);
     return envelope;
   }
 
@@ -184,7 +181,7 @@ export class KpiEvaluatorService {
   }
 
   private async evaluateBatch(
-    m: EntityManager, tenantId: string, equipment: EquipmentRef, profile: EquipmentProfile,
+    reads: TenantReads, tenantId: string, equipment: EquipmentRef, profile: EquipmentProfile,
     allFormulas: ClientFormula[], targets: ClientFormula[], at: Date, explicitWindow?: Window,
   ): Promise<KpiEnvelope[]> {
     const siblings = new Map(allFormulas.map((f) => [f.formulaKey, f]));
@@ -196,11 +193,12 @@ export class KpiEvaluatorService {
     const signalLookbackHours = new Map<string, number>();
     // A `shift` window is the machine's own shift, so it needs the machine's schedule:
     // read once for the batch, and only when some formula asks for it.
-    const shift = !explicitWindow && targets.some((t) => t.aggregationWindow === 'shift')
-      ? shiftWindow(await m.getRepository(EquipmentShift).find({
+    const shiftRows = !explicitWindow && targets.some((t) => t.aggregationWindow === 'shift')
+      ? await reads.run((m) => m.getRepository(EquipmentShift).find({
         where: { tenantId, sourceSystem: equipment.sourceSystem, externalId: equipment.externalId, status: 'active' },
-      }), at)
+      }))
       : null;
+    const shift = shiftRows ? shiftWindow(shiftRows, at) : null;
     for (const target of targets) {
       const display = explicitWindow
         ?? (target.aggregationWindow === 'shift' ? shift : resolveWindow(target.aggregationWindow, at));
@@ -231,124 +229,137 @@ export class KpiEvaluatorService {
     // readings. A reading counts only inside the segment of the binding that put
     // that device on this machine, so a device that moved is attributed correctly
     // on both sides of the move.
-    const segments = await bindingSegments(m, tenantId, equipment, allRequiredSignals, { by: 'signalKey', componentId: '' });
+    const segments = await reads.run((m) => bindingSegments(m, tenantId, equipment, allRequiredSignals, { by: 'signalKey', componentId: '' }));
     const toTelemetry = (list: BindingSegment[]): TelemetrySegment[] =>
       list.map(({ signal, imei, from, to }) => ({ signal, imei, from, to }));
     const readSegmentsInWindow = toTelemetry(overlapping(segments, readFrom, readTo));
 
-    const seriesBySignal = await this.reader.readSegments(m, tenantId, readSegmentsInWindow, readFrom, readTo);
+    const seriesBySignal = await reads.telemetry.readSegments(readSegmentsInWindow, readFrom, readTo);
     // Unbounded on the early side on purpose (task Q08S s3) — `seriesBySignal`
     // only holds what the window above asked for, so telling `stale` (readings
     // exist, none recently) apart from `no_readings` (none ever) needs the latest
     // reading regardless of when. "Ever" now means "ever on this machine": bounded
     // by the bindings, not by the device's whole life.
-    const latestEverBySignal = await this.reader.latestPerSignalInSegments(
-      m, tenantId, toTelemetry(segments.filter((s) => s.from <= at)), at,
+    const latestEverBySignal = await reads.telemetry.latestPerSignalInSegments(
+      toTelemetry(segments.filter((s) => s.from <= at)), at,
     );
 
-    // Client parameters (task QPARAM1 §4), one read for the whole batch, at the
-    // window's end — a fuel price that changed mid-month applies from when it was
-    // effective, not retroactively to a report that already ran.
-    const parameterNames = [...new Set(['stale_after_seconds', ...targets.flatMap((t) => t.requiredParameters)])];
-    const resolvedParameters = await resolveParameters(
-      m, tenantId, chainForEquipment(profile), parameterNames, explicitWindow?.to ?? at,
-    );
-    const parameters = new Map<string, number>();
-    for (const [name, resolved] of resolvedParameters) {
-      if (typeof resolved?.value === 'number') parameters.set(name, resolved.value);
-    }
-    const tenantStaleAfter = parameters.get('stale_after_seconds') ?? null;
-
-    // Per-signal staleness threshold: a tenant `stale_after_seconds` first, then
-    // the class's own requirement row, pinned to the equipment's granted
-    // class_version — there is no tenant copy of
-    // `equipment_class_sensor_requirement` to read instead (see
-    // `signal-freshness.ts`).
-    const staleAfterSecondsBySignal = new Map<string, number>();
-    if (profile.equipmentClassSlug && profile.classVersion) {
-      const requirements = await m.getRepository(EquipmentClassSensorRequirement).find({
-        where: {
-          classSlug: profile.equipmentClassSlug, classVersion: profile.classVersion, componentScope: '',
-          measurementRole: In(allRequiredSignals),
-        },
-      });
-      for (const req of requirements) {
-        staleAfterSecondsBySignal.set(req.measurementRole, resolveStaleAfterSeconds(req, tenantStaleAfter));
+    // Everything else the batch needs from the database, in one short transaction
+    // (D67): parameters, staleness, work orders, alert windows, the site and zones,
+    // the duty curve. No telemetry is read inside it.
+    const {
+      parameters, tenantStaleAfter, staleAfterSecondsBySignal, bindingStatus,
+      baselineSignals, excludedRangesBySignal, siteBoundary, zones, dutyCurve,
+    } = await reads.run(async (m) => {
+      // Client parameters (task QPARAM1 §4), one read for the whole batch, at the
+      // window's end — a fuel price that changed mid-month applies from when it was
+      // effective, not retroactively to a report that already ran.
+      const parameterNames = [...new Set(['stale_after_seconds', ...targets.flatMap((t) => t.requiredParameters)])];
+      const resolvedParameters = await resolveParameters(
+        m, tenantId, chainForEquipment(profile), parameterNames, explicitWindow?.to ?? at,
+      );
+      const parameters = new Map<string, number>();
+      for (const [name, resolved] of resolvedParameters) {
+        if (typeof resolved?.value === 'number') parameters.set(name, resolved.value);
       }
-    }
+      const tenantStaleAfter = parameters.get('stale_after_seconds') ?? null;
 
-    // Bound for this evaluation when a binding was in force at some point in the
-    // display window — not only at its end. A device moved off this machine mid-
-    // window still produced the first part of it here (task QFIX-DEVICES §2, case 4);
-    // a binding that closed before the window began is `unbound`, never a read from
-    // a device that has since left. The declared expected-period is the most recent
-    // binding's (signal_binding_version.expected_period_seconds, Q08S s1).
-    const displayFroms = targets.map((t) => perTargetWindow.get(t.formulaKey)?.from.getTime() ?? at.getTime());
-    const boundFrom = new Date(Math.min(at.getTime(), ...displayFroms));
-    const bindingStatus = new Map<string, number | null | undefined>();
-    for (const signal of allRequiredSignals) {
-      const inForce = overlapping(segments.filter((s) => s.signal === signal), boundFrom, at)
-        .sort((a, b) => b.from.getTime() - a.from.getTime());
-      // undefined = unbound; null | number = bound, with or without a declared period.
-      bindingStatus.set(signal, inForce.length ? inForce[0].expectedPeriodSeconds : undefined);
-    }
+      // Per-signal staleness threshold: a tenant `stale_after_seconds` first, then
+      // the class's own requirement row, pinned to the equipment's granted
+      // class_version — there is no tenant copy of
+      // `equipment_class_sensor_requirement` to read instead (see
+      // `signal-freshness.ts`).
+      const staleAfterSecondsBySignal = new Map<string, number>();
+      if (profile.equipmentClassSlug && profile.classVersion) {
+        const requirements = await m.getRepository(EquipmentClassSensorRequirement).find({
+          where: {
+            classSlug: profile.equipmentClassSlug, classVersion: profile.classVersion, componentScope: '',
+            measurementRole: In(allRequiredSignals),
+          },
+        });
+        for (const req of requirements) {
+          staleAfterSecondsBySignal.set(req.measurementRole, resolveStaleAfterSeconds(req, tenantStaleAfter));
+        }
+      }
 
-    const openOrders = await m.getRepository(WorkOrder).find({
-      where: { tenantId, sourceSystem: equipment.sourceSystem, externalId: equipment.externalId },
+      // Bound for this evaluation when a binding was in force at some point in the
+      // display window — not only at its end. A device moved off this machine mid-
+      // window still produced the first part of it here (task QFIX-DEVICES §2, case 4);
+      // a binding that closed before the window began is `unbound`, never a read from
+      // a device that has since left. The declared expected-period is the most recent
+      // binding's (signal_binding_version.expected_period_seconds, Q08S s1).
+      const displayFroms = targets.map((t) => perTargetWindow.get(t.formulaKey)?.from.getTime() ?? at.getTime());
+      const boundFrom = new Date(Math.min(at.getTime(), ...displayFroms));
+      const bindingStatus = new Map<string, number | null | undefined>();
+      for (const signal of allRequiredSignals) {
+        const inForce = overlapping(segments.filter((s) => s.signal === signal), boundFrom, at)
+          .sort((a, b) => b.from.getTime() - a.from.getTime());
+        // undefined = unbound; null | number = bound, with or without a declared period.
+        bindingStatus.set(signal, inForce.length ? inForce[0].expectedPeriodSeconds : undefined);
+      }
+
+      const openOrders = await m.getRepository(WorkOrder).find({
+        where: { tenantId, sourceSystem: equipment.sourceSystem, externalId: equipment.externalId },
+      });
+      // Machine-wide (task QCE4's own finding: work_order has no signal column)
+      // — the same ranges apply to every signal's baseline.
+      const workOrderRanges = openWorkOrderExcludedRanges(
+        openOrders.map((o) => ({
+          status: o.status as 'created' | 'in-progress' | 'completed' | 'cancelled',
+          startedAt: o.startedAt, createdAt: o.createdAt, endedAt: o.endedAt,
+        })),
+        at,
+      );
+      // Signal-specific (task QCE2.1 §5) — only the signals a baseline operator
+      // actually reaches back for need this at all.
+      const baselineSignals = [...signalLookbackHours.entries()].filter(([, h]) => h > 0).map(([s]) => s);
+      const alertRangesBySignal = await this.loadAlertExcludedRangesBySignal(
+        m, tenantId, equipment, profile, baselineSignals, at,
+      );
+      const excludedRangesBySignal = new Map<string, ExcludedRange[]>();
+      for (const signal of allRequiredSignals) {
+        excludedRangesBySignal.set(signal, [...workOrderRanges, ...(alertRangesBySignal.get(signal) ?? [])]);
+      }
+
+      // The site boundary (task QGEO1), read in this tenant session like the rest. One
+      // row, and only when the machine is placed somewhere.
+      const plant = profile.plantId
+        ? await m.getRepository(Plant).findOne({ where: { tenantId, id: profile.plantId } })
+        : null;
+      const siteBoundary = plant?.boundary ?? null;
+
+      // The machine's geofence zones (task QGEO2), by code — the same rule the zone API
+      // uses for "which zones apply to this machine". Few rows per account; read whole.
+      const zones = new Map(
+        (await m.getRepository(GeofenceZone).find({ where: { tenantId, enabled: true } }))
+          .filter((z) => zoneAppliesTo(z, profile))
+          .map((z) => [z.code, z.shape] as [string, ZoneShape]),
+      );
+
+      // The model's duty curve (D58), read only when a formula here asks for it. Ordered
+      // along the curve, as [head_m, flow_lpm, input_kw]: `CURVE_COLUMNS`' codes.
+      const wantsCurve = [...targets, ...siblings.values()].some((f) => callsOperator(f.compiledPlan, 'curve_at'));
+      const dutyCurve = wantsCurve
+        ? ((await m.query(
+          `SELECT c."head_m" AS h, c."flow_lpm" AS q, c."input_kw" AS p
+             FROM "equipment_model" em
+             JOIN "client_equipment_template_curve_point" c
+               ON c."tenant_id" = em."tenant_id" AND c."template_id" = em."client_equipment_template_id"
+            WHERE em."tenant_id" = $1 AND em."equipment_id" = $2 AND c."curve" = 'duty'
+            ORDER BY c."point"`, [tenantId, profile.id],
+        )) as { h: number; q: number; p: number }[]).map((r) => [r.h, r.q, r.p])
+        : null;
+      return {
+        parameters, tenantStaleAfter, staleAfterSecondsBySignal, bindingStatus,
+        baselineSignals, excludedRangesBySignal, siteBoundary, zones, dutyCurve,
+      };
     });
-    // Machine-wide (task QCE4's own finding: work_order has no signal column)
-    // — the same ranges apply to every signal's baseline.
-    const workOrderRanges = openWorkOrderExcludedRanges(
-      openOrders.map((o) => ({
-        status: o.status as 'created' | 'in-progress' | 'completed' | 'cancelled',
-        startedAt: o.startedAt, createdAt: o.createdAt, endedAt: o.endedAt,
-      })),
-      at,
-    );
-    // Signal-specific (task QCE2.1 §5) — only the signals a baseline operator
-    // actually reaches back for need this at all.
-    const baselineSignals = [...signalLookbackHours.entries()].filter(([, h]) => h > 0).map(([s]) => s);
-    const alertRangesBySignal = await this.loadAlertExcludedRangesBySignal(
-      m, tenantId, equipment, profile, baselineSignals, at,
-    );
-    const excludedRangesBySignal = new Map<string, ExcludedRange[]>();
-    for (const signal of allRequiredSignals) {
-      excludedRangesBySignal.set(signal, [...workOrderRanges, ...(alertRangesBySignal.get(signal) ?? [])]);
-    }
+
     // The baseline operators learn from operating hours only, and `avg_while_operating`
     // averages over them (fuel test report FU-4): either needs the gate.
     const operating = baselineSignals.length || targets.some((t) => callsOperator(t.compiledPlan, 'avg_while_operating'))
-      ? await this.loadOperatingGate(m, tenantId, equipment, readFrom, readTo)
+      ? await loadOperatingGateWith(reads, tenantId, equipment, readFrom, readTo)
       : undefined;
-
-    // The site boundary (task QGEO1), read in this tenant session like the rest. One
-    // row, and only when the machine is placed somewhere.
-    const plant = profile.plantId
-      ? await m.getRepository(Plant).findOne({ where: { tenantId, id: profile.plantId } })
-      : null;
-    const siteBoundary = plant?.boundary ?? null;
-
-    // The machine's geofence zones (task QGEO2), by code — the same rule the zone API
-    // uses for "which zones apply to this machine". Few rows per account; read whole.
-    const zones = new Map(
-      (await m.getRepository(GeofenceZone).find({ where: { tenantId, enabled: true } }))
-        .filter((z) => zoneAppliesTo(z, profile))
-        .map((z) => [z.code, z.shape] as [string, ZoneShape]),
-    );
-
-    // The model's duty curve (D58), read only when a formula here asks for it. Ordered
-    // along the curve, as [head_m, flow_lpm, input_kw]: `CURVE_COLUMNS`' codes.
-    const wantsCurve = [...targets, ...siblings.values()].some((f) => callsOperator(f.compiledPlan, 'curve_at'));
-    const dutyCurve = wantsCurve
-      ? ((await m.query(
-        `SELECT c."head_m" AS h, c."flow_lpm" AS q, c."input_kw" AS p
-           FROM "equipment_model" em
-           JOIN "client_equipment_template_curve_point" c
-             ON c."tenant_id" = em."tenant_id" AND c."template_id" = em."client_equipment_template_id"
-          WHERE em."tenant_id" = $1 AND em."equipment_id" = $2 AND c."curve" = 'duty'
-          ORDER BY c."point"`, [tenantId, profile.id],
-      )) as { h: number; q: number; p: number }[]).map((r) => [r.h, r.q, r.p])
-      : null;
 
     const signals = new Map<string, SignalStatus>();
     for (const signal of allRequiredSignals) {
@@ -365,7 +376,7 @@ export class KpiEvaluatorService {
         dutyCurve: dutyCurve && dutyCurve.length >= 2 ? dutyCurve : null,
         siblings: new Map([...siblings].map(([k, f]) => [k, { plan: f.compiledPlan }])),
       },
-      m, tenantId, toTelemetry(segments),
+      reads, toTelemetry(segments),
     )));
   }
 
@@ -373,7 +384,7 @@ export class KpiEvaluatorService {
   async loadOperatingGate(
     m: EntityManager, tenantId: string, equipment: EquipmentRef, from: Date, to: Date,
   ): Promise<OperatingGate> {
-    return loadOperatingGate(m, tenantId, equipment, from, to, this.reader);
+    return loadOperatingGate(m, tenantId, equipment, from, to);
   }
 
   /** Condition (a) of task QCE2.1 §5 — the same four-branch `appliesTo`
@@ -441,7 +452,7 @@ export class KpiEvaluatorService {
       siteBoundary: SiteBoundary | null; zones: Map<string, ZoneShape>; operating?: OperatingGate;
       dutyCurve: number[][] | null;
     },
-    m: EntityManager, tenantId: string, segments: TelemetrySegment[],
+    reads: TenantReads, segments: TelemetrySegment[],
   ): Promise<KpiEnvelope> {
     const unit = formula.resultUnit ?? 'dimensionless';
     const resultKind = formula.resultKind ?? 'scalar';
@@ -501,7 +512,7 @@ export class KpiEvaluatorService {
     };
 
     if (resultKind === 'series') {
-      const points = await this.evaluateSeries(formula, ctx, m, tenantId, segments);
+      const points = await this.evaluateSeries(formula, ctx, reads, segments);
       if (points.ok === false) {
         return { ...base, value: null, readiness: points.readiness, reason: points.reason, coverage };
       }
@@ -531,7 +542,7 @@ export class KpiEvaluatorService {
    * formula key — reported as a scope limit, not guessed at.
    */
   private async evaluateSeries(
-    formula: ClientFormula, ctx: PlanEvalContext, m: EntityManager, tenantId: string, segments: TelemetrySegment[],
+    formula: ClientFormula, ctx: PlanEvalContext, reads: TenantReads, segments: TelemetrySegment[],
   ): Promise<{ ok: true; value: SeriesPoint[] } | { ok: false; readiness: Readiness; reason?: Reason }> {
     const plan = formula.compiledPlan as any;
 
@@ -552,8 +563,8 @@ export class KpiEvaluatorService {
     }
 
     const bucketSeconds = pickBucketSeconds((ctx.window.to.getTime() - ctx.window.from.getTime()) / 1000);
-    const bucketed = await this.reader.readBucketedSegments(
-      m, tenantId, segments.filter((seg) => bucketPlan.columnBySignal.has(seg.signal)),
+    const bucketed = await reads.telemetry.readBucketedSegments(
+      segments.filter((seg) => bucketPlan.columnBySignal.has(seg.signal)),
       bucketSeconds, ctx.window.from, ctx.window.to,
     );
     const byBucketBySignal = new Map<string, Map<number, BucketAggregate>>();

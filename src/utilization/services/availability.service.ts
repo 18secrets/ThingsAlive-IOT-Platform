@@ -10,8 +10,7 @@ import {
   aggregateAvailability, Availability, AVAILABILITY_SIGNALS, computeAvailability,
   FleetAvailability, Period,
 } from './availability';
-import { telemetry } from '../../telemetry/store/telemetry-store.factory';
-import type { TelemetryStore } from '../../telemetry/store/telemetry-store';
+import { ScopedTelemetryReader, telemetryWithin } from '../../telemetry/store/scoped-telemetry';
 
 export interface EquipmentAvailability extends Availability {
   sourceSystem: string;
@@ -30,7 +29,6 @@ export interface EquipmentAvailability extends Availability {
  */
 @Injectable()
 export class AvailabilityService {
-  private readonly telemetry = telemetry;
 
   constructor(private readonly ds: DataSource) {}
 
@@ -100,7 +98,8 @@ export class AvailabilityService {
         .filter((d) => d.externalId === p.externalId && mine(d) && !!d.imei
           && d.validFrom <= period.to && (d.validTo === null || d.validTo > period.from))
         .map((d) => d.imei!))];
-      const readings = await readEngineState(this.telemetry, m, tenantId, imeis, period);
+      // Still inside this service's transaction: availability moves in a later D67 step.
+      const readings = await readEngineState(telemetryWithin(m, tenantId), imeis, period);
       const bound = devices.filter((d) => d.externalId === p.externalId && mine(d) && !!d.imei);
       const measurableFrom = bound.length ? new Date(Math.min(...bound.map((d) => d.validFrom.getTime()))) : null;
 
@@ -137,9 +136,9 @@ export async function firstLoggerBoundAt(
  * the chain's denominators disagree.
  */
 export async function readEngineState(
-  reader: TelemetryStore, m: EntityManager, tenantId: string, imeis: string[], period: Period,
+  reader: ScopedTelemetryReader, imeis: string[], period: Period,
 ): Promise<WindowReading[]> {
-  const bySignal = await reader.read(m, tenantId, imeis, [...AVAILABILITY_SIGNALS], period.from, period.to);
+  const bySignal = await reader.read(imeis, [...AVAILABILITY_SIGNALS], period.from, period.to);
   const readings: WindowReading[] = [];
   for (const [signal, rows] of bySignal) {
     for (const r of rows) readings.push({ signal, value: r.value, sourceTimestamp: r.at.toISOString() });
