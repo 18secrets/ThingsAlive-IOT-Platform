@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { compareSync, hashSync } from 'bcryptjs';
+import { compare, compareSync, hashSync } from 'bcryptjs';
 import { createHash, randomBytes } from 'node:crypto';
 
 /**
@@ -43,6 +43,21 @@ export class PasswordService {
     // remember the difference.
     if (!hash) return false;
     return compareSync(password, hash);
+  }
+
+  /**
+   * `verify`, without holding the process while it works. Every request path uses this.
+   *
+   * At cost 12, bcryptjs spends a quarter of a second or more of pure JavaScript on one
+   * comparison. The sync form spends it on the event loop, so every other request the API
+   * is serving, /health included, waits behind each login attempt, and a handful of
+   * attempts at once is seconds of a frozen API. The async form does the same work in
+   * slices and lets other requests run between them. `verify` stays for the seeds and
+   * specs that want an answer inline.
+   */
+  async check(password: string, hash: string | null): Promise<boolean> {
+    if (!hash) return false;
+    return compare(password, hash);
   }
 
   assertAcceptable(password: string, email?: string): void {
