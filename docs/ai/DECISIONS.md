@@ -1167,6 +1167,46 @@ only.
   5. Evaluation and replay.
   6. Everything else. Seeds may keep the old path.
 
+## D68 — Equipment manuals: uploaded PDFs, read into cited passages
+
+Decided by Tapas, 21 December 2026. Old manuals exist for equipment in the library; a
+recommendation and the assistant should be able to point at what the manual says, and the
+machine's page should link to the manual itself.
+
+- **Two scopes, one table.** `equipment_document.scope` is `class` (Things Alive's, attached
+  to a library class by slug, no tenant, shared by every version of the class) or `machine`
+  (an account's, attached to one machine by a real foreign key). A machine shows both.
+- **Who reads a class manual is a policy, not a WHERE clause (D09).** A second, SELECT-only
+  policy lets an account read a class document when it holds a live entitlement to the
+  class or has a machine of it; passages follow their document. A tenant session cannot
+  write, archive or re-chunk a class document. Not copied on grant
+  (`class-content-inventory.ts`): one PDF, read in place.
+- **PDF only.** It is the one format with page numbers to cite. Up to 200 MB, 2,000 pages.
+- **Text layer first, Gemini for scans.** `pdfjs-dist` (approved by name, pinned 6.5.438)
+  reads each page's text in a worker thread — off the API's event loop, and the way an
+  ESM-only package loads in this CommonJS build. Pages with no useful text go to the
+  assistant's own Gemini configuration (ASSISTANT_*; `MANUAL_READER_MODEL` overrides the
+  model), at most `MANUAL_PAGE_READ_LIMIT` (400) per document. Each passage records
+  `extraction: text | read`, so an answer quoting a number from a scan can say so. No
+  Gemini: scanned pages are counted unread, the rest is still ready.
+- **Search is hybrid, and answers ranks.** Passages of ≤1,200 characters, never across a
+  page. Meaning: the pinned bge-small profile (D47, `real[]`); words: a generated
+  `tsvector` (part numbers and fault codes, where a sentence model is weak). Fused by
+  reciprocal rank. No similarity leaves the service (G07). Without model files it is
+  words only and says so (`method: "words"`).
+- **Indexing never holds a connection across a slow call (D67).** Claim with SKIP LOCKED
+  and a 30-minute lease; fetch, parse, read and embed with no transaction; replace the
+  passages in one short transaction, only if the claim is still current — archiving wins.
+  Runs in the API process (it has the bucket and Gemini; the scheduler has neither), on by
+  default wherever asset storage is configured; `MANUAL_INDEXER_ENABLED` overrides.
+- **Recommendations cite, they do not change.** The rec-engine's evidence bundles are
+  immutable and hashed, so manuals are not folded into them. An alert's references are a
+  separate read, searched with the alert's own words (rule name, description, summary,
+  recommended action). The assistant gets `search_manuals` and is told to cite (title, p. N)
+  and say nothing the passages do not say.
+- **Never deleted by the app.** `archived` hides a document; the file and passages stay, so
+  a citation made last month still opens at its page.
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.

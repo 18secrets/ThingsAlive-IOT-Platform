@@ -21,6 +21,7 @@ import { FleetImportModule } from './fleet-import/fleet-import.module';
 import { ServiceRosterModule } from './service-roster/service-roster.module';
 import { RecEngineModule } from './rec-engine/rec-engine.module';
 import { EmbeddingModule } from './embedding/embedding.module';
+import { ManualsModule } from './manuals/manuals.module';
 import { RecFrameModule } from './rec-frame/rec-frame.module';
 import { SignalBindingModule } from './signal-binding/signal-binding.module';
 import { KpiModule } from './kpi/kpi.module';
@@ -153,6 +154,7 @@ export class AppModule {
               AssistantModule,
               RecEngineModule,
               EmbeddingModule,
+              ManualsModule,
               RecFrameModule,
             ]
           : []),

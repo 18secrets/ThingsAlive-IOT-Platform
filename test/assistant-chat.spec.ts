@@ -109,9 +109,10 @@ describeDb('assistant chat', () => {
   it('offers only read tools, and only those the caller\'s capabilities open', async () => {
     const names = (s: RequestScope) => tools.available(s).map((t) => t.name).sort();
     expect(names(acme)).toEqual(
-      ['list_alerts', 'list_equipment', 'list_incidents', 'list_work_orders', 'logger_health', 'machine_geofences', 'machine_page'],
+      ['list_alerts', 'list_equipment', 'list_incidents', 'list_work_orders', 'logger_health', 'machine_geofences', 'machine_page',
+        'search_manuals'],
     );
-    expect(names(viewer)).toEqual(['list_equipment', 'machine_geofences', 'machine_page']);
+    expect(names(viewer)).toEqual(['list_equipment', 'machine_geofences', 'machine_page', 'search_manuals']);
   });
 
   it('a tool the caller was not offered is refused when the model calls it anyway', async () => {

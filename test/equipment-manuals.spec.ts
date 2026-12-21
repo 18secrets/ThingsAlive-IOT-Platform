@@ -1,0 +1,583 @@
+import { INestApplication } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { createHash } from 'crypto';
+import request from 'supertest';
+import { DataSource } from 'typeorm';
+import { ASSET_STORAGE, AssetStorage, ObjectHead } from '../src/assets/asset-storage';
+import { AssistantTools } from '../src/assistant/assistant-tools';
+import { RequestScope } from '../src/auth/types/request-scope';
+import { CatalogAuthoringService } from '../src/catalog/services/catalog-authoring.service';
+import { Embedder, EmbeddingRuntime } from '../src/embedding/embedder';
+import { chunkPage, MAX_CHARS } from '../src/manuals/chunker';
+import { EquipmentDocument } from '../src/manuals/equipment-document.entity';
+import { MAX_ATTEMPTS, ManualIndexerService } from '../src/manuals/manual-indexer.service';
+import { ManualService } from '../src/manuals/manual.service';
+import { PageReader } from '../src/manuals/page-reader';
+import { extractPdfText, hasUsefulText } from '../src/manuals/pdf-text';
+import { createApp } from '../src/main';
+import { mintPlatformToken } from '../src/platform/platform-token';
+import { withTenantId } from '../src/scope/tenant-session';
+import { createTestDataSource, describeDb, undoMigrationNamed } from './db';
+
+const MIGRATION = 'EquipmentDocuments1767700000000';
+const SECRET = 'test-secret-equipment-manuals';
+const ISSUER = 'things-alive-equipment-manuals-test';
+const S3_ENV = {
+  ASSET_S3_ENDPOINT: 'http://127.0.0.1:9',
+  ASSET_S3_BUCKET: 'ta-manuals',
+  ASSET_S3_ACCESS_KEY_ID: 'AKIATESTMANUALS',
+  ASSET_S3_SECRET_ACCESS_KEY: 'secret-that-must-never-be-returned',
+  ASSET_S3_REGION: 'auto',
+};
+const SRC = 'ta-2.0';
+const CLASS = 'manual-test-genset';
+const DIM = 384;
+const platform: RequestScope = { tenantId: '', userId: 'deepak', roles: ['master-admin'], isPlatformRole: true };
+const acme: RequestScope = { tenantId: 'acme', userId: 'u-acme', roles: ['super admin'], isPlatformRole: false };
+const globex: RequestScope = { tenantId: 'globex', userId: 'u-globex', roles: ['super admin'], isPlatformRole: false };
+
+// ------------------------------------------------------------------ fixtures
+
+/**
+ * A real PDF, built here rather than checked in, so what each page says is readable in
+ * the test. An empty string makes a page with no text layer at all — what a scan is to
+ * the reader.
+ */
+function pdf(pages: string[]): Buffer {
+  const objs: string[] = [];
+  const kids = pages.map((_, i) => `${3 + i * 2} 0 R`).join(' ');
+  objs.push('<< /Type /Catalog /Pages 2 0 R >>');
+  objs.push(`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`);
+  const font = 3 + pages.length * 2;
+  pages.forEach((text, i) => {
+    const lines = text.split('\n').map((l, k) => `BT /F1 11 Tf 50 ${750 - k * 14} Td (${l.replace(/[()\\]/g, '')}) Tj ET`).join('\n');
+    const stream = text ? lines : '';
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${4 + i * 2} 0 R /Resources << /Font << /F1 ${font} 0 R >> >> >>`);
+    objs.push(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
+  });
+  objs.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  objs.forEach((o, i) => { offsets.push(Buffer.byteLength(out)); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const xref = Buffer.byteLength(out);
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
+}
+
+const COOLANT_PAGE = 'Section 4 Cooling system\nThe engine coolant temperature must not exceed 95 degrees C under load.\n'
+  + 'If the coolant temperature alarm sounds, stop the engine and let it cool before opening the radiator cap.\n'
+  + 'Check the coolant level and the radiator fins for blockage.';
+const BELT_PAGE = 'Section 7 Fan belt\nCheck the fan belt tension every 250 running hours. Deflection should be 10 to 12 mm.\n'
+  + 'Replace the belt with part number FB-2291 when it is cracked or glazed.';
+/** What the fake reader "sees" on the scanned page. */
+const SCANNED_TEXT = 'Section 9 Air filter\nThe air filter restriction indicator turns red when the element is clogged. '
+  + 'Clean or replace the air filter element, part AF-7710.';
+const MANUAL = pdf([COOLANT_PAGE, '', BELT_PAGE]);
+
+/** A hashed bag of words, normalised: the same stand-in library-embedding.spec uses. */
+class BagOfWords implements Embedder {
+  async embed(texts: string[]): Promise<number[][]> {
+    return texts.map((t) => {
+      const v = new Array(DIM).fill(0);
+      for (const w of t.toLowerCase().split(/[^a-z0-9]+/).filter((x) => x.length > 2)) {
+        v[createHash('sha256').update(w).digest().readUInt16BE(0) % DIM] += 1;
+      }
+      const n = Math.sqrt(v.reduce((s, x) => s + x * x, 0)) || 1;
+      return v.map((x) => x / n);
+    });
+  }
+}
+const withModel: EmbeddingRuntime = { available: () => true, forProfile: async () => new BagOfWords() };
+const noModel: EmbeddingRuntime = { available: () => false, forProfile: async () => { throw new Error('no model'); } };
+
+class FakeReader implements PageReader {
+  readonly name = 'fake-reader';
+  asked: number[][] = [];
+  constructor(private readonly text: Record<number, string>, private readonly fail = false) {}
+  async read(_pdf: Buffer, pages: number[]): Promise<Map<number, string>> {
+    this.asked.push(pages);
+    if (this.fail) throw new Error('reader is down');
+    // Also answers for a page it was not asked about: the indexer must drop that.
+    return new Map(Object.entries({ ...this.text, 99: 'not asked for' }).map(([k, v]) => [Number(k), v]));
+  }
+}
+
+/**
+ * Equipment manuals (D68): a library class's manuals shared with every account that
+ * holds the class, a machine's own documents, read into page-numbered passages and
+ * searched by meaning and by words. What is tested is what the database refuses as well
+ * as what the service does — visibility is a policy, not a WHERE clause.
+ */
+describeDb('equipment manuals: upload, read, search and cite', () => {
+  let owner: DataSource;
+  let app: INestApplication;
+  let ds: DataSource;
+  let storage: AssetStorage;
+  let headResult: ObjectHead | null;
+  let bytes: Buffer;
+
+  beforeAll(async () => {
+    owner = await createTestDataSource();
+    await owner.query(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`);
+    await owner.runMigrations({ transaction: 'all' });
+    Object.assign(process.env, S3_ENV, {
+      AUTH_JWT_SECRET: SECRET, AUTH_JWT_ISSUER: ISSUER, AUTH_TENANT_CLAIM: 'client_id', CORS_ORIGINS: 'http://localhost:3000',
+      EMBEDDING_MODEL_DIR: '/nonexistent-model-dir',
+    });
+    delete process.env.ASSET_S3_PUBLIC_BASE_URL;
+    delete process.env.ASSISTANT_MODEL;
+    app = await createApp({ database: true });
+    await app.init();
+    ds = app.get(DataSource);
+    storage = app.get(ASSET_STORAGE);
+    // The two network calls, faked; presigning is the real SDK, offline.
+    storage.head = async () => headResult;
+    storage.getBytes = async () => bytes;
+  }, 60_000);
+
+  afterAll(async () => {
+    await app?.close();
+    await owner?.destroy();
+    for (const k of [...Object.keys(S3_ENV), 'EMBEDDING_MODEL_DIR']) delete process.env[k];
+  });
+
+  beforeEach(async () => {
+    await owner.query(`
+      TRUNCATE TABLE "equipment_document_chunk", "equipment_document", "alert_event", "alert_rule",
+        "client_catalog_entitlement", "equipment_profile", "equipment_class_profile" RESTART IDENTITY CASCADE`);
+    await owner.query(`INSERT INTO tenant (tenant_id, name) VALUES ('acme', 'Acme'), ('globex', 'Globex') ON CONFLICT DO NOTHING`);
+    await app.get(CatalogAuthoringService).createClass(platform, CLASS, { name: 'Manual test genset', expectedSignals: [] });
+    await machine('acme', 'GEN-1', CLASS);
+    await machine('globex', 'GX-1', null);
+    headResult = { contentType: 'application/pdf', size: MANUAL.length };
+    bytes = MANUAL;
+  });
+
+  const machine = (tenant: string, code: string, cls: string | null) => owner.query(
+    `INSERT INTO equipment_profile (tenant_id, source_system, external_id, name, equipment_class_slug, origin, status, tier, readiness)
+       VALUES ($1, $2, $3, $3, $4, 'client', 'active', 'basic', '{}'::jsonb)`, [tenant, SRC, code, cls]);
+
+  const service = (runtime: EmbeddingRuntime = withModel) => new ManualService(ds, storage, runtime);
+  const indexer = (reader: PageReader | null = new FakeReader({ 2: SCANNED_TEXT }), runtime: EmbeddingRuntime = withModel) =>
+    new ManualIndexerService(ds, storage, runtime, reader);
+
+  /** A class manual, uploaded, confirmed and read. */
+  const classManual = async (title = 'Genset operator manual', reader?: PageReader | null) => {
+    const { document } = await service().issueClassUpload(platform, CLASS, { title, kind: 'manual', contentType: 'application/pdf' });
+    await service().confirmClass(platform, CLASS, document.id);
+    await indexer(reader).runOnce();
+    return document.id;
+  };
+  const machineDoc = async (scope = acme, code = 'GEN-1', title = 'GEN-1 service bulletin') => {
+    const { document } = await service().issueMachineUpload(scope, { sourceSystem: SRC, externalId: code },
+      { title, kind: 'service_bulletin', contentType: 'application/pdf' });
+    await service().confirmMachine(scope, { sourceSystem: SRC, externalId: code }, document.id);
+    return document.id;
+  };
+  const gen1 = { sourceSystem: SRC, externalId: 'GEN-1' };
+
+  const bearerPlatform = () => mintPlatformToken({ role: 'master-admin', subject: 'deepak@things-alive.io' }, { secret: SECRET, issuer: ISSUER }).token;
+  const bearerTenant = (tenant: string, roles = ['super admin']) => app.get(JwtService).signAsync(
+    { sub: '00000000-0000-4000-8000-0000000000f1', client_id: tenant, roles }, { secret: SECRET, issuer: ISSUER });
+
+  // ================================================================ reading a PDF
+
+  describe('reading', () => {
+    it('1. reads each page\'s text layer, and a page with none comes back empty', async () => {
+      const { pages } = await extractPdfText(MANUAL);
+      expect(pages).toHaveLength(3);
+      expect(pages[0]).toContain('must not exceed 95 degrees C');
+      expect(pages[1]).toBe('');
+      expect(pages[2]).toContain('FB-2291');
+      expect(pages.map(hasUsefulText)).toEqual([true, false, true]);
+    });
+
+    it('2. refuses what is not a PDF, naming why', async () => {
+      await expect(extractPdfText(Buffer.from('this is a word document'))).rejects.toThrow(/could not be opened/);
+    });
+
+    it('3. a long page splits into passages no longer than the limit, on line boundaries, and none crosses a page', () => {
+      const long = Array.from({ length: 40 }, (_, i) => `Step ${i + 1}. Loosen the bolt and check the torque against the table.`).join('\n');
+      const chunks = chunkPage(long);
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks.every((c) => c.length <= MAX_CHARS)).toBe(true);
+      expect(chunks.every((c) => c.startsWith('Step '))).toBe(true);
+      expect(chunks.join('\n')).toBe(long);
+    });
+
+    it('4. indexes text pages as text and the scanned page through the reader, and only the pages asked for', async () => {
+      const reader = new FakeReader({ 2: SCANNED_TEXT });
+      const id = await classManual('Genset operator manual', reader);
+      expect(reader.asked).toEqual([[2]]);
+      const doc = await owner.getRepository(EquipmentDocument).findOneByOrFail({ id });
+      expect(doc).toMatchObject({ status: 'ready', pageCount: 3, pagesText: 2, pagesRead: 1, pagesUnreadable: 0, failureReason: null });
+      const chunks: { page: number; extraction: string; has_vector: boolean }[] = await owner.query(
+        `SELECT page, extraction, vector IS NOT NULL AS has_vector FROM equipment_document_chunk WHERE document_id = $1 ORDER BY page`, [id]);
+      expect(chunks.map((c) => [c.page, c.extraction, c.has_vector])).toEqual([[1, 'text', true], [2, 'read', true], [3, 'text', true]]);
+    });
+
+    it('5. with no reader the scanned page is counted as unread, and the rest is still ready, with a note saying so', async () => {
+      const id = await classManual('No reader', null);
+      const doc = await owner.getRepository(EquipmentDocument).findOneByOrFail({ id });
+      expect(doc).toMatchObject({ status: 'ready', pagesText: 2, pagesRead: 0, pagesUnreadable: 1 });
+      expect(doc.failureReason).toMatch(/1 page\(s\) have no text layer and no page reader/);
+    });
+
+    it('6. a reader that fails leaves the text pages indexed and says what was missed', async () => {
+      const id = await classManual('Reader down', new FakeReader({}, true));
+      const doc = await owner.getRepository(EquipmentDocument).findOneByOrFail({ id });
+      expect(doc).toMatchObject({ status: 'ready', pagesUnreadable: 1 });
+      expect(doc.failureReason).toMatch(/reader is down/);
+    });
+
+    it('7. a file that is not a PDF fails with the reason; no passages are written', async () => {
+      bytes = Buffer.from('not a pdf at all');
+      const id = await classManual('Broken');
+      const doc = await owner.getRepository(EquipmentDocument).findOneByOrFail({ id });
+      expect(doc.status).toBe('failed');
+      expect(doc.failureReason).toMatch(/could not be opened/);
+      expect(await owner.query(`SELECT 1 FROM equipment_document_chunk WHERE document_id = $1`, [id])).toHaveLength(0);
+    });
+
+    it('8. with no model files, passages are stored without vectors and still found by their words', async () => {
+      const { document } = await service().issueClassUpload(platform, CLASS, { title: 'Words only', kind: 'manual', contentType: 'application/pdf' });
+      await service().confirmClass(platform, CLASS, document.id);
+      await indexer(null, noModel).runOnce();
+      expect((await owner.query(`SELECT count(*)::int AS n FROM equipment_document_chunk WHERE vector IS NOT NULL`))[0].n).toBe(0);
+      const found = await service(noModel).search(acme, gen1, 'FB-2291 belt');
+      expect(found.method).toBe('words');
+      expect(found.hits[0]).toMatchObject({ page: 3, matchedBy: ['words'] });
+    });
+
+    it('9. a storage error puts the document back in the queue, and it gives up after the attempt limit', async () => {
+      const { document } = await service().issueClassUpload(platform, CLASS, { title: 'Flaky', kind: 'manual', contentType: 'application/pdf' });
+      await service().confirmClass(platform, CLASS, document.id);
+      storage.getBytes = async () => { throw new Error('bucket unreachable'); };
+      try {
+        for (let i = 0; i < MAX_ATTEMPTS; i++) expect(await indexer().runOnce()).toMatchObject({ status: 'queued' });
+        expect(await indexer().runOnce()).toMatchObject({ status: 'failed' });
+      } finally {
+        storage.getBytes = async () => bytes;
+      }
+      expect(await indexer().runOnce()).toBeNull();
+    });
+
+    it('10. a document archived while it was being read stays archived; the read is dropped', async () => {
+      const { document } = await service().issueClassUpload(platform, CLASS, { title: 'Race', kind: 'manual', contentType: 'application/pdf' });
+      await service().confirmClass(platform, CLASS, document.id);
+      const slow = indexer(null);
+      const real = slow.read.bind(slow);
+      slow.read = async (b: Buffer) => {
+        const out = await real(b);
+        await service().archiveClass(platform, CLASS, document.id);
+        return out;
+      };
+      expect(await slow.runOnce()).toMatchObject({ status: 'skipped' });
+      expect((await owner.getRepository(EquipmentDocument).findOneByOrFail({ id: document.id })).status).toBe('archived');
+      expect(await owner.query(`SELECT 1 FROM equipment_document_chunk WHERE document_id = $1`, [document.id])).toHaveLength(0);
+    });
+  });
+
+  // ================================================================ the database refuses
+
+  describe('refused by the database', () => {
+    const asTenant = (tenant: string, sql: string, params: unknown[] = []) => withTenantId(ds, tenant, (m) => m.query(sql, params));
+
+    it('11. a class document naming no class', async () => {
+      await expect(owner.query(
+        `INSERT INTO equipment_document (scope, class_slug, title, kind, uploaded_by) VALUES ('class', 'no-such-class', 'x', 'manual', 'u')`,
+      )).rejects.toThrow(/no equipment class "no-such-class"/);
+    });
+
+    it('12. a machine document naming another account\'s machine', async () => {
+      await expect(asTenant('globex',
+        `INSERT INTO equipment_document (tenant_id, scope, source_system, external_id, title, kind, uploaded_by)
+           VALUES ('globex', 'machine', $1, 'GEN-1', 'x', 'manual', 'u')`, [SRC],
+      )).rejects.toThrow(/fk_equipment_document_machine/);
+    });
+
+    it('13. an account writing a library document, or writing as another account', async () => {
+      await expect(asTenant('acme',
+        `INSERT INTO equipment_document (scope, class_slug, title, kind, uploaded_by) VALUES ('class', $1, 'x', 'manual', 'u')`, [CLASS],
+      )).rejects.toThrow(/row-level security/);
+      await expect(asTenant('acme',
+        `INSERT INTO equipment_document (tenant_id, scope, source_system, external_id, title, kind, uploaded_by)
+           VALUES ('globex', 'machine', $1, 'GX-1', 'x', 'manual', 'u')`, [SRC],
+      )).rejects.toThrow(/row-level security/);
+    });
+
+    it('14. an account changing, archiving or re-chunking a library document it can read', async () => {
+      const id = await classManual();
+      // Readable: acme has a machine of the class.
+      expect(await asTenant('acme', `SELECT id FROM equipment_document WHERE id = $1`, [id])).toHaveLength(1);
+      // The UPDATE sees no row it may change, so nothing changes.
+      await asTenant('acme', `UPDATE equipment_document SET title = 'mine now', status = 'archived', archived_at = now() WHERE id = $1`, [id]);
+      await asTenant('acme', `DELETE FROM equipment_document_chunk WHERE document_id = $1`, [id]);
+      expect((await owner.getRepository(EquipmentDocument).findOneByOrFail({ id })).title).toBe('Genset operator manual');
+      expect((await owner.query(`SELECT count(*)::int AS n FROM equipment_document_chunk WHERE document_id = $1`, [id]))[0].n).toBe(3);
+    });
+
+    it('15. deleting a document at all, from an account session', async () => {
+      const id = await machineDoc();
+      await expect(asTenant('acme', `DELETE FROM equipment_document WHERE id = $1`, [id])).rejects.toThrow(/permission denied/);
+    });
+
+    it('16. a passage whose tenant is not its document\'s', async () => {
+      const id = await classManual();
+      await expect(owner.query(
+        `INSERT INTO equipment_document_chunk (document_id, tenant_id, page, ordinal, text, extraction) VALUES ($1, 'acme', 9, 0, 'smuggled', 'text')`, [id],
+      )).rejects.toThrow(/tenant acme on a passage of a document whose tenant is none/);
+    });
+
+    it('16b. a second passage at the same place in a document, a library one or an account\'s', async () => {
+      const lib = await classManual();
+      await expect(owner.query(
+        `INSERT INTO equipment_document_chunk (document_id, tenant_id, page, ordinal, text, extraction) VALUES ($1, NULL, 1, 0, 'again', 'text')`, [lib],
+      )).rejects.toThrow(/page 1 passage 0 of document .* already exists/);
+      const own = await machineDoc();
+      await indexer().runOnce();
+      await expect(asTenant('acme',
+        `INSERT INTO equipment_document_chunk (document_id, tenant_id, page, ordinal, text, extraction) VALUES ($1, 'acme', 1, 0, 'again', 'text')`, [own],
+      )).rejects.toThrow(/uq_equipment_document_chunk/);
+    });
+
+    it('17. re-attaching a document, or un-archiving one', async () => {
+      const id = await machineDoc();
+      await expect(owner.query(`UPDATE equipment_document SET external_id = 'GEN-2' WHERE id = $1`, [id]))
+        .rejects.toThrow(/what a document is attached to never changes/);
+      await service().archiveMachine(acme, gen1, id);
+      await expect(owner.query(`UPDATE equipment_document SET status = 'queued', archived_at = NULL WHERE id = $1`, [id]))
+        .rejects.toThrow(/an archived document stays archived/);
+    });
+  });
+
+  // ================================================================ who sees what
+
+  describe('visibility', () => {
+    it('18. a library manual is seen by an account with a machine of the class, or a live entitlement, and by nobody else', async () => {
+      const id = await classManual();
+      const sees = async (tenant: string) =>
+        (await withTenantId(ds, tenant, (m) => m.query(`SELECT d.id, (SELECT count(*)::int FROM equipment_document_chunk c WHERE c.document_id = d.id) AS n FROM equipment_document d`)));
+      expect(await sees('acme')).toEqual([{ id, n: 3 }]);
+      expect(await sees('globex')).toEqual([]);
+      await owner.query(`INSERT INTO client_catalog_entitlement (tenant_id, equipment_class_slug, granted_by) VALUES ('globex', $1, 'u')`, [CLASS]);
+      expect(await sees('globex')).toEqual([{ id, n: 3 }]);
+      await owner.query(`UPDATE client_catalog_entitlement SET revoked_at = now(), revoked_by = 'u' WHERE tenant_id = 'globex'`);
+      expect(await sees('globex')).toEqual([]);
+    });
+
+    it('19. a machine\'s own document, and its passages, are its account\'s alone', async () => {
+      const id = await machineDoc();
+      await indexer().runOnce();
+      const count = (tenant: string) => withTenantId(ds, tenant, async (m) => [
+        (await m.query(`SELECT count(*)::int AS n FROM equipment_document WHERE id = $1`, [id]))[0].n,
+        (await m.query(`SELECT count(*)::int AS n FROM equipment_document_chunk WHERE document_id = $1`, [id]))[0].n,
+      ]);
+      expect(await count('acme')).toEqual([1, 3]);
+      expect(await count('globex')).toEqual([0, 0]);
+    });
+
+    it('20. a person assigned to other machines does not reach this one\'s manuals', async () => {
+      await classManual();
+      const operator: RequestScope = { ...acme, roles: ['operational'], equipmentIds: ['GEN-9'] };
+      await expect(service().listForMachine(operator, gen1)).rejects.toThrow(/No such equipment/);
+      await expect(service().search(operator, gen1, 'coolant')).rejects.toThrow(/No such equipment/);
+    });
+
+    it('21. an archived library manual disappears from accounts and from search, and the platform still lists it on request', async () => {
+      const id = await classManual();
+      await service().archiveClass(platform, CLASS, id);
+      expect(await service().listForMachine(acme, gen1)).toEqual([]);
+      expect((await service().search(acme, gen1, 'coolant temperature')).hits).toEqual([]);
+      expect(await service().listClass(platform, CLASS)).toEqual([]);
+      expect((await service().listClass(platform, CLASS, true)).map((d) => d.status)).toEqual(['archived']);
+    });
+  });
+
+  // ================================================================ search and citations
+
+  describe('search', () => {
+    it('22. finds the page that answers, cites its document and page, and says how it matched', async () => {
+      await classManual();
+      const found = await service().search(acme, gen1, 'coolant temperature too high, what should I do');
+      expect(found.method).toBe('hybrid');
+      expect(found.hits[0]).toMatchObject({ title: 'Genset operator manual', scope: 'class', page: 1, extraction: 'text' });
+      expect(found.hits[0].matchedBy).toEqual(['meaning', 'words']);
+      expect(found.hits[0].text).toContain('must not exceed 95 degrees C');
+      expect(found.coverage).toEqual({ documents: 1, ready: 1, waiting: 0, failed: 0 });
+      // Ranks, never a similarity: a 0.83 beside a repair step reads as a confidence.
+      expect(JSON.stringify(found)).not.toMatch(/score|similarity|confidence/);
+    });
+
+    it('23. a part number finds its page, and a scanned page is found and marked as read by a model', async () => {
+      await classManual();
+      expect((await service().search(acme, gen1, 'FB-2291')).hits[0]).toMatchObject({ page: 3 });
+      expect((await service().search(acme, gen1, 'air filter clogged')).hits[0]).toMatchObject({ page: 2, extraction: 'read' });
+    });
+
+    it('24. searches the machine\'s own documents beside its type\'s, and says what is still being read', async () => {
+      await classManual();
+      await machineDoc();
+      const before = await service().search(acme, gen1, 'fan belt');
+      expect(before.coverage).toEqual({ documents: 2, ready: 1, waiting: 1, failed: 0 });
+      await indexer().runOnce();
+      const after = await service().search(acme, gen1, 'fan belt tension');
+      expect(new Set(after.hits.filter((h) => h.page === 3).map((h) => h.scope))).toEqual(new Set(['class', 'machine']));
+    });
+
+    it('25. a machine with no manuals answers no hits and zero coverage, not an error', async () => {
+      expect(await service().search(acme, gen1, 'coolant')).toMatchObject({ hits: [], coverage: { documents: 0, ready: 0 } });
+    });
+
+    it('26. an alert\'s references are searched with the alert\'s own words, and only on its machine', async () => {
+      await classManual();
+      const [rule] = await owner.query(
+        `INSERT INTO alert_rule (tenant_id, slug, name, description, recommended_action, trigger, params, enabled)
+           VALUES ('acme', 'coolant-high', 'Coolant temperature high', 'Coolant above limit',
+                   'Stop the engine and check the radiator', 'signal-threshold', '{"signal":"coolant_temp_c","max":95}', false)
+         RETURNING id`);
+      const [alert] = await owner.query(
+        `INSERT INTO alert_event (tenant_id, rule_id, rule_name, source_system, external_id, severity, summary, evidence, state, fired_at)
+           VALUES ('acme', $1, 'Coolant temperature high', $2, 'GEN-1', 'high', 'Coolant 101 C', '{}'::jsonb, 'open', now())
+         RETURNING id`, [rule.id, SRC]);
+      const refs = await service().referencesForAlert(acme, gen1, alert.id);
+      expect(refs.query).toContain('Stop the engine and check the radiator');
+      expect(refs.hits[0]).toMatchObject({ page: 1 });
+      await expect(service().referencesForAlert(globex, { sourceSystem: SRC, externalId: 'GX-1' }, alert.id))
+        .rejects.toThrow(/No such alert on this machine/);
+    });
+
+    it('27. the assistant\'s search_manuals tool answers from the same search, by machine code', async () => {
+      await classManual();
+      const tools = app.get(AssistantTools);
+      expect(tools.available(acme).map((t) => t.name)).toContain('search_manuals');
+      const out = await tools.run(acme, 'search_manuals', { code: 'GEN-1', query: 'radiator cap coolant' }) as { hits: { page: number; title: string }[] };
+      expect(out.hits[0]).toMatchObject({ page: 1, title: 'Genset operator manual' });
+    });
+  });
+
+  // ================================================================ the upload flow
+
+  describe('upload, confirm, open', () => {
+    it('28. refuses anything but a PDF, and an upload that never arrived', async () => {
+      await expect(service().issueClassUpload(platform, CLASS, { title: 'x', kind: 'manual', contentType: 'image/png' }))
+        .rejects.toThrow(/"image\/png" is not allowed/);
+      const { document } = await service().issueClassUpload(platform, CLASS, { title: 'x', kind: 'manual', contentType: 'application/pdf' });
+      headResult = null;
+      await expect(service().confirmClass(platform, CLASS, document.id)).rejects.toMatchObject({ response: { code: 'upload_missing' } });
+      headResult = { contentType: 'application/pdf', size: 300 * 1024 * 1024 };
+      await expect(service().confirmClass(platform, CLASS, document.id)).rejects.toThrow(/the limit is 200 MB/);
+    });
+
+    it('29. two confirms at once: both answer, the document is confirmed once', async () => {
+      const { document } = await service().issueMachineUpload(acme, gen1, { title: 'x', kind: 'manual', contentType: 'application/pdf' });
+      const results = await Promise.allSettled([
+        service().confirmMachine(acme, gen1, document.id), service().confirmMachine(acme, gen1, document.id),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+      expect(results.map((r) => (r as PromiseFulfilledResult<{ status: string }>).value.status)).toEqual(['queued', 'queued']);
+      const [row] = await owner.query(`SELECT status, confirmed_at, asset_key, pending_key FROM equipment_document WHERE id = $1`, [document.id]);
+      expect(row).toMatchObject({ status: 'queued', asset_key: `documents/${document.id}.pdf`, pending_key: null });
+      // Confirmed once: a second confirm that wrote would have moved confirmed_at.
+      const again = await service().confirmMachine(acme, gen1, document.id);
+      expect(again.status).toBe('queued');
+      expect((await owner.query(`SELECT confirmed_at FROM equipment_document WHERE id = $1`, [document.id]))[0].confirmed_at)
+        .toEqual(row.confirmed_at);
+    });
+
+    it('30. two archives at once: both answer, archived once, by the first', async () => {
+      const id = await machineDoc();
+      const results = await Promise.allSettled([service().archiveMachine(acme, gen1, id), service().archiveMachine(acme, gen1, id)]);
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+      const rows = await owner.query(`SELECT status, archived_at FROM equipment_document WHERE id = $1`, [id]);
+      expect(rows).toEqual([{ status: 'archived', archived_at: expect.any(Date) }]);
+    });
+
+    it('31. a library manual is read-only through a machine: it opens, but cannot be archived there', async () => {
+      const id = await classManual();
+      const file = await service().machineFile(acme, gen1, id, 3);
+      expect(file.viewerUrl).toBe(`${file.url}#page=3`);
+      expect(file.url).toContain(`documents/${id}.pdf`);
+      expect(file.url).not.toContain('secret-that-must-never-be-returned');
+      await expect(service().machineFile(acme, gen1, id, 4)).rejects.toThrow(/Page 4 is not in this document \(3 pages\)/);
+      await expect(service().archiveMachine(acme, gen1, id)).rejects.toThrow(/No such document here/);
+    });
+
+    it('32. a failed document can be read again, and a re-read replaces its passages rather than adding to them', async () => {
+      bytes = Buffer.from('broken');
+      const id = await classManual();
+      bytes = MANUAL;
+      expect((await service().requeueClass(platform, CLASS, id)).status).toBe('queued');
+      await indexer().runOnce();
+      await service().requeueClass(platform, CLASS, id);
+      await indexer().runOnce();
+      expect((await owner.query(`SELECT count(*)::int AS n FROM equipment_document_chunk WHERE document_id = $1`, [id]))[0].n).toBe(3);
+    });
+  });
+
+  describe('over HTTP', () => {
+    it('33. Things Alive uploads a class manual; an account lists it on its machine, searches it and opens a page', async () => {
+      const server = app.getHttpServer();
+      const staff = `Bearer ${bearerPlatform()}`;
+      const up = await request(server).post(`/api/v1/platform/catalog/equipment-classes/${CLASS}/documents/upload-url`)
+        .set('Authorization', staff).send({ title: 'Genset manual', kind: 'manual', contentType: 'application/pdf' });
+      expect(up.status).toBe(201);
+      expect(up.body).toMatchObject({ method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, document: { status: 'upload_pending' } });
+      const id = up.body.document.id;
+      const confirmed = await request(server).post(`/api/v1/platform/catalog/equipment-classes/${CLASS}/documents/${id}/confirm`)
+        .set('Authorization', staff);
+      expect(confirmed.status).toBe(200);
+      expect(confirmed.body.status).toBe('queued');
+      await indexer().runOnce();
+
+      const tenant = `Bearer ${await bearerTenant('acme')}`;
+      const list = await request(server).get(`/api/v1/equipment/${SRC}/GEN-1/documents`).set('Authorization', tenant);
+      expect(list.status).toBe(200);
+      expect(list.body).toEqual([expect.objectContaining({ id, scope: 'class', status: 'ready', pageCount: 3, pages: { text: 2, read: 1, unreadable: 0 } })]);
+
+      // The app's own embedder has no model files here: words only, and still found.
+      const found = await request(server).get(`/api/v1/equipment/${SRC}/GEN-1/manual-search`).query({ q: 'fan belt tension' })
+        .set('Authorization', tenant);
+      expect(found.status).toBe(200);
+      expect(found.body).toMatchObject({ method: 'words', hits: [expect.objectContaining({ page: 3, documentId: id })] });
+
+      const file = await request(server).get(`/api/v1/equipment/${SRC}/GEN-1/documents/${id}/file`).query({ page: 3 })
+        .set('Authorization', tenant);
+      expect(file.status).toBe(200);
+      expect(file.body.viewerUrl).toMatch(/#page=3$/);
+    });
+
+    it('34. an account cannot manage library manuals, and a viewer cannot attach a document to a machine', async () => {
+      const server = app.getHttpServer();
+      const tenant = `Bearer ${await bearerTenant('acme')}`;
+      const asTenant = await request(server).post(`/api/v1/platform/catalog/equipment-classes/${CLASS}/documents/upload-url`)
+        .set('Authorization', tenant).send({ title: 'x', kind: 'manual', contentType: 'application/pdf' });
+      expect(asTenant.status).toBe(403);
+      const viewer = `Bearer ${await bearerTenant('acme', ['operational'])}`;
+      const attach = await request(server).post(`/api/v1/equipment/${SRC}/GEN-1/documents/upload-url`)
+        .set('Authorization', viewer).send({ title: 'x', kind: 'manual', contentType: 'application/pdf' });
+      expect(attach.status).toBe(403);
+      expect(await owner.getRepository(EquipmentDocument).count()).toBe(0);
+    });
+
+    it('35. refuses an unknown kind, and a search with nothing to look for', async () => {
+      const server = app.getHttpServer();
+      const tenant = `Bearer ${await bearerTenant('acme')}`;
+      const kind = await request(server).post(`/api/v1/equipment/${SRC}/GEN-1/documents/upload-url`)
+        .set('Authorization', tenant).send({ title: 'x', kind: 'brochure', contentType: 'application/pdf' });
+      expect(kind.status).toBe(400);
+      const empty = await request(server).get(`/api/v1/equipment/${SRC}/GEN-1/manual-search`).query({ q: '' }).set('Authorization', tenant);
+      expect(empty.status).toBe(400);
+    });
+  });
+
+  // Last: it takes the schema down past this migration.
+  it('36. the migration comes down cleanly and goes back up', async () => {
+    await undoMigrationNamed(owner, MIGRATION);
+    const [t] = await owner.query(`SELECT to_regclass('equipment_document') AS d, to_regclass('equipment_document_chunk') AS c`);
+    expect(t).toEqual({ d: null, c: null });
+    await owner.runMigrations({ transaction: 'all' });
+    expect((await owner.query(`SELECT to_regclass('equipment_document')::text AS d`))[0].d).toBe('equipment_document');
+  });
+});

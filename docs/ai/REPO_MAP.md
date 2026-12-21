@@ -47,8 +47,9 @@ modules the layer prompts reference (`physics.py`, `prediction.py`, `agents.py`,
 | audit | `src/audit` | `platform_access_log`, platform-read interceptor | code |
 | common / config / health | `src/common`, `src/config`, `src/health` | error envelope, severity, DTOs, readiness probe | code + `error-envelope.spec.ts`, `readiness.spec.ts`, `severity.spec.ts` |
 | **context** | — | **absent** | — |
-| **knowledge** | — | **absent** | — |
-| **retrieval** | — | **absent** | — |
+| manuals | `src/manuals` | equipment manuals (D68): class and machine PDFs, page-numbered passages, hybrid search, alert references, `search_manuals` tool | code + `equipment-manuals.spec.ts` |
+| **knowledge** | — | equipment manuals only (`src/manuals`) | — |
+| **retrieval** | — | manual passages and library entries (`src/manuals`, `src/embedding`) | — |
 | **agents / MCP** | — | **absent** | — |
 | **evaluation** | — | **absent** | — |
 
