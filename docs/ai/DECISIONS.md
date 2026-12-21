@@ -1211,6 +1211,16 @@ machine's page should link to the manual itself.
   removed there only — up to three passes, so a table heading under the header goes too.
   Whether a page is a scan is still judged on its text as printed. Queries with a digit in
   them weigh the word branch double: a part number matches or it does not.
+- **Contents pages rank low, not out.** A page with a contents heading line, or five
+  dot-leader entries ending in a page label ("…1-1"), keeps a quarter of its fused score —
+  it names every system, so it otherwise wins most queries. Judged at search time on the
+  whole page, so no schema change and no re-index. A query that mentions contents or an
+  index gets them at full weight. A part-number index is not a contents page.
+- **Legend pages rank low the same way.** A page headed "Code explanation", "Abbreviations",
+  "Glossary" or "How to use this manual", or explaining a table column ("(Column (2))"),
+  uses every part word in passing. It keeps the same quarter, unless the query asks what a
+  code or term means. Never judged on being front matter: a safety summary is front matter
+  too. A bare "Legend" is not one — wiring diagrams carry it.
 - **Presigned URLs carry no checksum parameters.** The S3 client is built with checksums
   `WHEN_REQUIRED`; the SDK's newer default signs a CRC into presigned PUT and GET URLs that
   S3-compatible stores refuse.

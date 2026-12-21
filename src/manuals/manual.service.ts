@@ -13,6 +13,7 @@ import { EMBEDDING_RUNTIME, EmbeddingRuntime } from '../embedding/embedder';
 import { EmbeddingProfile } from '../embedding/embedding.entities';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { runTenantSpanning, withTenantSession } from '../scope/tenant-session';
+import { isLegendPage, isNavigationPage } from './chunker';
 import { DocumentKind, EquipmentDocument } from './equipment-document.entity';
 
 export interface MachineRef { sourceSystem: string; externalId: string }
@@ -63,6 +64,14 @@ const BRANCH_K = 20;
 export const MAX_HITS = 10;
 /** Reciprocal-rank fusion's constant, the usual 60: ranks, not scores, so the two branches need no calibration. */
 const RRF_K = 60;
+/** Fused candidates checked for contents and legend pages before the cut to `limit`. */
+const NAV_POOL = 40;
+/**
+ * The share of its fused score a page about the manual keeps — its contents or its legend.
+ * A quarter puts it below a passage either branch ranked in its top 20 alone, so it shows
+ * only when little else matched — still findable, never the first answer to "fuel filter".
+ */
+const NAV_WEIGHT = 0.25;
 
 /**
  * Equipment manuals (D68): attach, list, open at a page, and search.
@@ -399,7 +408,8 @@ export class ManualService {
         ORDER BY "rank" LIMIT $3`,
       [q, ids, BRANCH_K]);
 
-    const top = fuse(q, byMeaning, byWords).slice(0, limit);
+    const pool = fuse(q, byMeaning, byWords).slice(0, NAV_POOL);
+    const top = demote(pool, await this.pagesAboutTheManual(m, q, pool.map(([id]) => id))).slice(0, limit);
     if (!top.length) return { query: q, method, hits: [], coverage };
     const chunks: { id: string; document_id: string; page: number; text: string; extraction: 'text' | 'read' }[] = await m.query(
       `SELECT "id", "document_id", "page", "text", "extraction" FROM "equipment_document_chunk" WHERE "id" = ANY ($1::uuid[])`,
@@ -417,6 +427,27 @@ export class ManualService {
       }];
     });
     return { query: q, method, hits, coverage };
+  }
+
+  /**
+   * The candidates on a page about the manual rather than the machine — its contents or
+   * its legend — judged on all of the page's passages, and leaving out the kind the query
+   * asks for.
+   */
+  private async pagesAboutTheManual(m: EntityManager, q: string, ids: string[]): Promise<Set<string>> {
+    const contents = !asksForContents(q);
+    const legend = !asksForLegend(q);
+    if (!ids.length || (!contents && !legend)) return new Set();
+    const pages: { id: string; page_text: string }[] = await m.query(
+      `SELECT c."id", string_agg(p."text", E'\n' ORDER BY p."ordinal") AS "page_text"
+         FROM "equipment_document_chunk" c
+         JOIN "equipment_document_chunk" p ON p."document_id" = c."document_id" AND p."page" = c."page"
+        WHERE c."id" = ANY ($1::uuid[])
+        GROUP BY c."id"`,
+      [ids]);
+    return new Set(pages
+      .filter((r) => (contents && isNavigationPage(r.page_text)) || (legend && isLegendPage(r.page_text)))
+      .map((r) => r.id));
   }
 
   private requirePdf(contentType: string): void {
@@ -463,6 +494,26 @@ export function fuse(
     }
   }
   return [...fused.entries()].sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
+}
+
+/** Someone looking for the contents page gets it at full weight. */
+export function asksForContents(query: string): boolean {
+  return /\b(contents|index|list of (figures|illustrations|tables))\b/i.test(query);
+}
+
+/**
+ * Someone asking what a code or a term means gets the legend at full weight. "Code" alone
+ * counts: a fault code is looked up in the legend as often as anywhere.
+ */
+export function asksForLegend(query: string): boolean {
+  return /\b(codes?|abbreviations?|acronyms?|glossary|definitions?|define|means?|meaning|stands? for|legend|symbols?)\b/i.test(query);
+}
+
+/** Contents and legend passages keep NAV_WEIGHT of their score; the rest keep their order. */
+export function demote<T extends { score: number }>(fused: [string, T][], nav: Set<string>): [string, T][] {
+  if (!nav.size) return fused;
+  const weighted = fused.map(([id, f]) => [id, { ...f, score: nav.has(id) ? f.score * NAV_WEIGHT : f.score }] as [string, T]);
+  return weighted.sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
 }
 
 function view(d: EquipmentDocument): DocumentView {

@@ -93,6 +93,46 @@ export function stripDocument(pages: string[]): { pages: string[]; running: Set<
   return { pages: out, running };
 }
 
+/** A whole line that is a contents heading — not a body sentence that mentions one. */
+const NAV_HEADING = /^(table of contents|contents|list of (illustrations|figures|tables))\b[\s\-–—]*(\(?continued\)?)?$/i;
+/** An entry with dot leaders ending in a chapter-page label: "Figure 1 Generator Set ......1-1". */
+const NAV_ENTRY = /\.{5,}\s*\d+-\d+$/;
+
+/**
+ * True for a contents page or a list of figures. Such a page names every system in the
+ * manual, so it matches almost any query in both branches — on the 21 Dec run it outranked
+ * the parts page it pointed to. Judged on the whole page, since a contents page can split
+ * into passages and only the first carries the heading. Parts rows also use dot leaders,
+ * but end in a quantity ("ELEMENT......1"), not a page label; an index of part numbers is
+ * neither, and stays — it is where a part number is looked up.
+ */
+export function isNavigationPage(text: string): boolean {
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.some((l) => NAV_HEADING.test(l)) || lines.filter((l) => NAV_ENTRY.test(l)).length >= 5;
+}
+
+/**
+ * A whole line heading a legend: what the manual's own codes, columns and short forms mean.
+ * Not a bare "Legend" or "Symbols": a wiring diagram carries one, and a diagram is content.
+ */
+const LEGEND_HEADING = new RegExp('^(code explanation|code application\\s*/\\s*explanation|explanation of (codes|columns|symbols)|'
+  + '(list of )?abbreviations( and (acronyms|symbols))?|glossary|how to use this manual)\\s*:?$', 'i');
+/** A paragraph explaining a column of the manual's own tables: "b. SMR CODE (Column (2))." */
+const LEGEND_COLUMN = /\(column \(\d+\)\)/i;
+
+/**
+ * True for a page explaining how to read the manual — what its codes, columns and
+ * abbreviations mean. It uses every part word in passing ("Assembled by unit…"), so it
+ * outranked the air cleaner page for "air cleaner assembly" on the 21 Dec run. It is the
+ * right answer only to a question about a code or a term, which `asksForLegend` lets
+ * through. Judged on headings and column notes only, never on being front matter: a
+ * safety summary is front matter too, and must never be pushed down.
+ */
+export function isLegendPage(text: string): boolean {
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.some((l) => LEGEND_HEADING.test(l)) || lines.some((l) => LEGEND_COLUMN.test(l));
+}
+
 function split(text: string, on: RegExp): string[] {
   return text.split(on).map((s) => s.trim()).filter(Boolean);
 }

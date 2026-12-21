@@ -8,7 +8,7 @@ import { AssistantTools } from '../src/assistant/assistant-tools';
 import { RequestScope } from '../src/auth/types/request-scope';
 import { CatalogAuthoringService } from '../src/catalog/services/catalog-authoring.service';
 import { Embedder, EmbeddingRuntime } from '../src/embedding/embedder';
-import { chunkPage, MAX_CHARS, runningLines, stripDocument, stripRunningLines } from '../src/manuals/chunker';
+import { chunkPage, isLegendPage, isNavigationPage, MAX_CHARS, runningLines, stripDocument, stripRunningLines } from '../src/manuals/chunker';
 import { EquipmentDocument } from '../src/manuals/equipment-document.entity';
 import { MAX_ATTEMPTS, ManualIndexerService } from '../src/manuals/manual-indexer.service';
 import { ManualService, fuse } from '../src/manuals/manual.service';
@@ -494,6 +494,55 @@ describeDb('equipment manuals: upload, read, search and cite', () => {
       expect(fuse('radiator cap', meaning, words).map(([id]) => id)[0]).toBe('pin-page');
       expect(fuse('radiator cap', [{ chunk_id: 'a', rank: 1 }], [{ chunk_id: 'b', rank: 1 }]).map(([id]) => id)).toEqual(['a', 'b']);
       expect(fuse('part 7710', [{ chunk_id: 'a', rank: 1 }], [{ chunk_id: 'b', rank: 1 }]).map(([id]) => id)).toEqual(['b', 'a']);
+    });
+
+    it('24c. a contents page is told from a parts page and a part-number index', () => {
+      expect(isNavigationPage('iv\nTABLE OF CONTENTS - continued\nGROUP 0502 RADIATOR\nNo Parts Authorized')).toBe(true);
+      expect(isNavigationPage('List of Figures\nFigure 1 Generator')).toBe(true);
+      // No heading, but five entries ending in a page label: the first page of a contents list.
+      expect(isNavigationPage([1, 2, 3, 4, 5].map((n) => `Figure ${n} Housing ...............${n}-1`).join('\n'))).toBe(true);
+      // Parts rows have dot leaders too, ending in a quantity.
+      expect(isNavigationPage([1, 2, 3, 4, 5, 6].map((n) => `${n} PAOZZ 30554 88-2079${n} NUT,HEXAGON..........${n}`).join('\n'))).toBe(false);
+      expect(isNavigationPage('PART NUMBER INDEX\nCAGEC PART NUMBER STOCK NUMBER FIG. ITEM\n30554 88-21610 21 35')).toBe(false);
+      // A sentence pointing at the contents is not one.
+      expect(isNavigationPage('Find the radiator in the table of contents before you start.')).toBe(false);
+    });
+
+    it('24d. a contents page that names the system ranks below the page about it, unless the contents are asked for', async () => {
+      bytes = pdf([
+        // Without the demotion this page wins both branches: it says "fuel filter" five times.
+        'TABLE OF CONTENTS\nFuel filter ......2-1\nFuel filter housing ......2-1\nFuel filter element ......2-2\n'
+          + 'Fuel filter gasket ......2-2\nFuel filter drain ......2-3',
+        'Section 2\nEvery 500 hours, replace the fuel filter element and prime the pump before starting the engine again.',
+        'Section 1 Cooling system\nCheck the radiator coolant level daily.',
+      ]);
+      await classManual('Contents manual', null);
+      const hits = (await service().search(acme, gen1, 'fuel filter')).hits;
+      expect(hits[0].page).toBe(2);
+      expect(hits.map((h) => h.page)).toContain(1);
+      expect((await service().search(acme, gen1, 'fuel filter in the contents')).hits[0].page).toBe(1);
+    });
+
+    it('24e. a legend page is told from a diagram and a safety page', () => {
+      expect(isLegendPage('xi\nCode Explanation\nAO - (Assembled by unit) Items with these codes')).toBe(true);
+      expect(isLegendPage('b. SMR CODE (Column (2)). The Source, Maintenance, and Recoverability code')).toBe(true);
+      expect(isLegendPage('List of Abbreviations\nAC alternating current')).toBe(true);
+      expect(isLegendPage('Glossary')).toBe(true);
+      // A wiring diagram has a legend; it is still the diagram.
+      expect(isLegendPage('Figure 7 Wiring diagram\nLegend\nB battery\nK1 relay')).toBe(false);
+      expect(isLegendPage('WARNING\nHigh voltage is used in this equipment. Death on contact may result.')).toBe(false);
+    });
+
+    it('24f. a legend that uses the part words ranks below the parts page, unless a code is asked about', async () => {
+      bytes = pdf([
+        // Without the demotion this page wins: "air cleaner assembly" three times, in passing.
+        'Code Explanation\nAO - Air cleaner assembly by unit. AF - Air cleaner assembly by support.\n'
+          + 'AD - Air cleaner assembly by depot. XA - Do not requisition.',
+        'Group 0402\nThe air cleaner assembly is replaced as one part, 88-21046.',
+      ]);
+      await classManual('Legend manual', null);
+      expect((await service().search(acme, gen1, 'air cleaner assembly')).hits[0].page).toBe(2);
+      expect((await service().search(acme, gen1, 'what does code AO mean for the air cleaner assembly')).hits[0].page).toBe(1);
     });
 
     it('25. a machine with no manuals answers no hits and zero coverage, not an error', async () => {
