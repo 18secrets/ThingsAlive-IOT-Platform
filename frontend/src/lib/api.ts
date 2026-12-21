@@ -5714,3 +5714,111 @@ export async function apiImportFaultCodes(type: FaultCodeType, step: "check" | "
   if (!res.ok) throw new ApiError(body?.error?.message ?? "Could not read the workbook.", res.status);
   return body;
 }
+
+// ---------------------------------------------------------------- equipment manuals (D68)
+
+export const DOCUMENT_KINDS = ["manual", "service_bulletin", "parts_catalogue", "wiring_diagram", "other"] as const;
+export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
+export type DocumentStatus = "upload_pending" | "queued" | "indexing" | "ready" | "failed" | "archived";
+/** The server's own limit (MAX_DOCUMENT_BYTES): refused here first, before a 200 MB upload that would fail. */
+export const MAX_DOCUMENT_BYTES = 200 * 1024 * 1024;
+
+export interface EquipmentDocument {
+  id: string;
+  /** `class`: the library's manual for the machine's type, shared by every machine of it. `machine`: this machine's own. */
+  scope: "class" | "machine";
+  classSlug: string | null;
+  title: string;
+  kind: DocumentKind;
+  status: DocumentStatus;
+  sizeBytes: number | null;
+  pageCount: number | null;
+  /** Pages read from the PDF's text, pages read from their image, pages nobody could read. */
+  pages: { text: number; read: number; unreadable: number } | null;
+  /** Why it failed, or what an otherwise-ready read could not do. */
+  note: string | null;
+  uploadedAt: string;
+  indexedAt: string | null;
+}
+
+export interface ManualHit {
+  rank: number;
+  documentId: string;
+  title: string;
+  kind: DocumentKind;
+  scope: "class" | "machine";
+  /** The PDF's page, the one the file link opens at — not a label printed on it. */
+  page: number;
+  text: string;
+  /** `read`: a scanned page, transcribed by a model. */
+  extraction: "text" | "read";
+  matchedBy: ("meaning" | "words" | "definition")[];
+}
+
+export interface ManualSearch {
+  query: string;
+  method: "hybrid" | "words";
+  hits: ManualHit[];
+  /** What was searched, so "nothing found" is never read as "the manual says nothing". */
+  coverage: { documents: number; ready: number; waiting: number; failed: number };
+}
+
+export interface DocumentFile { documentId: string; title: string; page: number | null; url: string; viewerUrl: string }
+export interface DocumentUpload {
+  document: EquipmentDocument;
+  uploadUrl: string;
+  method: "PUT";
+  headers: Record<string, string>;
+}
+export interface DocumentInput { title: string; kind: DocumentKind; contentType: string }
+
+const classDocsPath = (slug: string) => `/platform/catalog/equipment-classes/${encodeURIComponent(slug)}/documents`;
+const machinePath = (sourceSystem: string, externalId: string) =>
+  `/equipment/${encodeURIComponent(sourceSystem)}/${encodeURIComponent(externalId)}`;
+const pageQuery = (page?: number) => (page ? `?page=${page}` : "");
+
+export function apiListClassDocuments(slug: string, includeArchived = false): Promise<EquipmentDocument[]> {
+  return authFetch(`${classDocsPath(slug)}${includeArchived ? "?includeArchived=true" : ""}`);
+}
+export function apiRequestClassDocumentUpload(slug: string, input: DocumentInput): Promise<DocumentUpload> {
+  return authFetch(`${classDocsPath(slug)}/upload-url`, { method: "POST", body: JSON.stringify(input) });
+}
+export function apiConfirmClassDocument(slug: string, id: string): Promise<EquipmentDocument> {
+  return authFetch(`${classDocsPath(slug)}/${id}/confirm`, { method: "POST" });
+}
+export function apiClassDocumentFile(slug: string, id: string, page?: number): Promise<DocumentFile> {
+  return authFetch(`${classDocsPath(slug)}/${id}/file${pageQuery(page)}`);
+}
+export function apiReindexClassDocument(slug: string, id: string): Promise<EquipmentDocument> {
+  return authFetch(`${classDocsPath(slug)}/${id}/reindex`, { method: "POST" });
+}
+export function apiArchiveClassDocument(slug: string, id: string): Promise<EquipmentDocument> {
+  return authFetch(`${classDocsPath(slug)}/${id}/archive`, { method: "POST" });
+}
+
+export function apiListMachineDocuments(sourceSystem: string, externalId: string): Promise<EquipmentDocument[]> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/documents`);
+}
+export function apiMachineDocumentFile(sourceSystem: string, externalId: string, id: string, page?: number): Promise<DocumentFile> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/documents/${id}/file${pageQuery(page)}`);
+}
+export function apiSearchManuals(sourceSystem: string, externalId: string, q: string, limit = 10): Promise<ManualSearch> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/manual-search?q=${encodeURIComponent(q)}&limit=${limit}`);
+}
+export function apiAlertManualReferences(
+  sourceSystem: string, externalId: string, alertId: string, limit = 5,
+): Promise<ManualSearch & { alertId: string }> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/alerts/${alertId}/manual-references?limit=${limit}`);
+}
+export function apiRequestMachineDocumentUpload(sourceSystem: string, externalId: string, input: DocumentInput): Promise<DocumentUpload> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/documents/upload-url`, { method: "POST", body: JSON.stringify(input) });
+}
+export function apiConfirmMachineDocument(sourceSystem: string, externalId: string, id: string): Promise<EquipmentDocument> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/documents/${id}/confirm`, { method: "POST" });
+}
+export function apiReindexMachineDocument(sourceSystem: string, externalId: string, id: string): Promise<EquipmentDocument> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/documents/${id}/reindex`, { method: "POST" });
+}
+export function apiArchiveMachineDocument(sourceSystem: string, externalId: string, id: string): Promise<EquipmentDocument> {
+  return authFetch(`${machinePath(sourceSystem, externalId)}/documents/${id}/archive`, { method: "POST" });
+}
