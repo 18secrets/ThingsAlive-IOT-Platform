@@ -12,6 +12,12 @@ export type VisualContentType = (typeof VISUAL_CONTENT_TYPES)[number];
  * textures inside, so one object serves the whole model. */
 export const MODEL_CONTENT_TYPES = ['model/gltf-binary'] as const;
 
+/** An equipment manual (D68): PDF, the one format with pages to cite. */
+export const DOCUMENT_CONTENT_TYPES = ['application/pdf'] as const;
+
+/** Old scanned manuals run large; past this a PDF is more likely a mistake than a manual. */
+export const MAX_DOCUMENT_BYTES = 200 * 1024 * 1024;
+
 /** A sanity bound on what a confirm will accept, not a processing step. */
 export const MAX_VISUAL_BYTES = 50 * 1024 * 1024;
 
@@ -39,6 +45,11 @@ export interface AssetStorage {
   readUrl(key: string): Promise<string>;
   /** What is actually at `key`, or null when nothing is — checked at confirm. */
   head(key: string): Promise<ObjectHead | null>;
+  /**
+   * The object's bytes. The one read that brings them into the API: an equipment manual
+   * has to be read to be indexed (D68). Everything a browser needs still goes by URL.
+   */
+  getBytes(key: string): Promise<Buffer>;
 }
 
 export interface AssetStorageConfig {
@@ -94,6 +105,14 @@ export class S3AssetStorage implements AssetStorage {
       region: config.region,
       forcePathStyle: true,
       credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
+      // Checksums only where S3 requires one. The SDK's default since 2025 signs a CRC32
+      // into every presigned PUT — the CRC of an empty body, since the bytes are not known
+      // when the URL is made — and a checksum mode into every presigned GET. A store that
+      // honours them refuses the real upload; one that does not know them refuses the
+      // signature (a local S3-compatible store did both, 21 Dec). Neither is wanted for a
+      // URL the browser fills in later; the presigned URL is the integrity boundary here.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
     });
   }
 
@@ -134,6 +153,12 @@ export class S3AssetStorage implements AssetStorage {
       throw err;
     }
   }
+
+  async getBytes(key: string): Promise<Buffer> {
+    const out = await this.client.send(new GetObjectCommand({ Bucket: this.config.bucket, Key: this.at(key) }));
+    if (!out.Body) throw new Error(`Object ${key} has no body.`);
+    return Buffer.from(await out.Body.transformToByteArray());
+  }
 }
 
 /** No bucket configured: the API still boots, and visuals read
@@ -145,6 +170,7 @@ export class UnconfiguredAssetStorage implements AssetStorage {
   presignPut(): Promise<string> { return this.refuse(); }
   readUrl(): Promise<string> { return this.refuse(); }
   head(): Promise<ObjectHead | null> { return this.refuse(); }
+  getBytes(): Promise<Buffer> { return this.refuse(); }
 }
 
 export function assetStorageFrom(env: Record<string, string | undefined>, logger = new Logger('AssetStorage')): AssetStorage {

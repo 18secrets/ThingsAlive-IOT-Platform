@@ -97,6 +97,7 @@ import { ProposalRuleEnablement } from '../proposal/entities/proposal-rule-enabl
 import { RecFrame } from '../rec-frame/rec-frame.entity';
 import { FORECAST_ENTITIES } from '../forecast/forecast.entities';
 import { EMBEDDING_ENTITIES } from '../embedding/embedding.entities';
+import { MANUAL_ENTITIES } from '../manuals/equipment-document.entity';
 import { EVALUATION_ENTITIES } from '../evaluation/evaluation.entities';
 import { SHIFT_FUEL_ENTITIES } from '../shift-fuel/shift-fuel.entities';
 import { ClientEquipmentClassVisualAnchor } from '../client-catalog/entities/client-equipment-class-visual-anchor.entity';
@@ -227,6 +228,7 @@ export const ENTITIES = [
   DtcPullWatermark,
   ...FORECAST_ENTITIES,
   ...EMBEDDING_ENTITIES,
+  ...MANUAL_ENTITIES,
   ...EVALUATION_ENTITIES,
   ...SHIFT_FUEL_ENTITIES,
   ...SITE_TWIN_ENTITIES,
