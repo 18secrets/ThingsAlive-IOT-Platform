@@ -19,6 +19,7 @@ import {
 } from '../lib/api';
 import { PanelRow, PanelRows, shortWhen } from '../components/common/PanelRow';
 import { FuelPerShiftPanel } from '../components/equipment/FuelPerShiftPanel';
+import { MachineManualsPanel } from '../components/manuals/MachineManualsPanel';
 import { appLocale, appTimeZone } from '../lib/dateLocale';
 import { Skeleton } from '../components/common/Skeleton';
 
@@ -173,6 +174,7 @@ export const ThingDetailLivePage: React.FC = () => {
             )}
           </div>
           <FuelPerShiftPanel sourceSystem={sourceSystem} externalId={externalId} />
+          <MachineManualsPanel sourceSystem={sourceSystem} externalId={externalId} />
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs space-y-2">
           <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100"><Wrench className="w-4 h-4" />{t('thingLive.costParams')}</p>

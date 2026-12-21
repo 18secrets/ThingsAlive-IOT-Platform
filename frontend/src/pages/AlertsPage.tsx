@@ -2,10 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { AlertCircle, AlertTriangle, CheckCircle2, Plus, Sparkles, Edit2, ExternalLink } from 'lucide-react';
+import { AlertCircle, AlertTriangle, BookOpen, CheckCircle2, Plus, Sparkles, Edit2, ExternalLink } from 'lucide-react';
 import { Input, SelectPicker } from 'rsuite';
 import { usePageHeader } from '../lib/PageHeaderContext';
 import { Modal } from '../components/common/Modal';
+import { AlertForManual, AlertManualModal } from '../components/manuals/AlertManualModal';
 import { Chip } from '../components/common/Chip';
 import { ListTable } from '../components/common/ListTable';
 import { LIST_PANEL, TablePagination, usePagination } from '../components/common/TablePagination';
@@ -47,6 +48,7 @@ function ruleScopeText(rule: AlertRule, plants: Plant[], equipment: EquipmentPro
 export const AlertsPage: React.FC = () => {
   const { t } = useTranslation('alerts');
   const { t: ts } = useTranslation('shared');
+  const { t: tm } = useTranslation('manuals');
   const [viewMode, setViewMode] = useViewMode('alerts');
   usePageHeader({ title: t('translation:pages.alerts.title'), subtitle: t('translation:pages.alerts.subtitle') });
   const navigate = useNavigate();
@@ -60,6 +62,7 @@ export const AlertsPage: React.FC = () => {
   const [error, setError] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [manualFor, setManualFor] = useState<AlertForManual | null>(null);
   const [editingRule, setEditingRule] = useState<AlertRule | 'new' | null>(null);
 
   const refreshEvents = () => apiListAlerts({ state: ['open', 'acknowledged'] }).then(setEvents);
@@ -208,6 +211,15 @@ export const AlertsPage: React.FC = () => {
       )}
       <button disabled={busyId === e.id} onClick={() => resolve(e.id)} className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:border-emerald-300 disabled:opacity-50 cursor-pointer">
         {t('events.resolve')}
+      </button>
+      {/* What the machine's manuals say about this alert, opening at the page (D68). */}
+      <button
+        onClick={() => setManualFor({ id: e.id, sourceSystem: e.sourceSystem, externalId: e.externalId, ruleName: e.ruleName, machineName: machineName(e) })}
+        title={tm('alert.button')}
+        aria-label={tm('alert.button')}
+        className={`${compact ? 'p-1.5 text-slate-500 hover:text-sky-600' : 'inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold'} rounded-lg border border-slate-200 dark:border-slate-700 hover:border-sky-300 cursor-pointer`}
+      >
+        {compact ? <BookOpen className="w-3.5 h-3.5" /> : <><BookOpen className="w-3.5 h-3.5" />{tm('alert.buttonShort')}</>}
       </button>
       <button
         onClick={() => navigate(`/admin/equipment/${encodeURIComponent(e.sourceSystem)}/${encodeURIComponent(e.externalId)}/page`)}
@@ -396,6 +408,8 @@ export const AlertsPage: React.FC = () => {
           {!loading && shown.length > 0 && <TablePagination pinToBottom {...eventPager} />}
         </div>
       </div>
+
+      <AlertManualModal alert={manualFor} onClose={() => setManualFor(null)} />
 
       <Modal
         isOpen={editingRule !== null}

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, Activity, Bell, Fuel, GitBranch, Image as ImageIcon, Radio } from 'lucide-react';
+import { ArrowLeft, Activity, Bell, BookOpen, Fuel, GitBranch, Image as ImageIcon, Radio } from 'lucide-react';
 import {
   AlertRuleTemplate, AlertRuleTemplateInput, CausalChain, CausalChainInput, EquipmentClass, Scenario, ScenarioInput,
 } from '../lib/api';
@@ -12,9 +12,10 @@ import { ClassCausalChainsPanel } from '../components/admin/class-detail/ClassCa
 import { ClassVisualPanel } from '../components/admin/class-detail/ClassVisualPanel';
 import { ClassModelPanel } from '../components/admin/class-detail/ClassModelPanel';
 import { ClassFuelFiguresPanel } from '../components/admin/class-detail/ClassFuelFiguresPanel';
+import { ClassManualsPanel } from '../components/manuals/ClassManualsPanel';
 import { representativeOf } from '../lib/classVersion';
 
-type DetailTab = 'signals' | 'predictions' | 'alerts' | 'chains' | 'visual' | 'fuel';
+type DetailTab = 'signals' | 'predictions' | 'alerts' | 'chains' | 'visual' | 'fuel' | 'manuals';
 
 interface EquipmentClassDetailPageProps {
   classes: EquipmentClass[];
@@ -86,6 +87,7 @@ export const EquipmentClassDetailPage: React.FC<EquipmentClassDetailPageProps> =
     { id: 'chains', label: t('classDetail.tabs.chains'), icon: GitBranch, count: causalChainsForClass.length },
     { id: 'visual', label: t('classDetail.tabs.visual'), icon: ImageIcon },
     { id: 'fuel', label: t('classDetail.tabs.fuel'), icon: Fuel },
+    { id: 'manuals', label: t('classDetail.tabs.manuals'), icon: BookOpen },
   ];
 
   return (
@@ -196,6 +198,7 @@ export const EquipmentClassDetailPage: React.FC<EquipmentClassDetailPageProps> =
         </div>
       )}
       {tab === 'fuel' && <ClassFuelFiguresPanel slug={cls.slug} version={cls.version} />}
+      {tab === 'manuals' && <ClassManualsPanel slug={cls.slug} />}
     </div>
   );
 };

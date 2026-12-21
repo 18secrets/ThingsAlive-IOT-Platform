@@ -341,7 +341,8 @@
       "alerts": "Alert Rules",
       "chains": "Causal Chains",
       "visual": "Visual",
-      "fuel": "Fuel"
+      "fuel": "Fuel",
+      "manuals": "Manuals"
     }
   },
   "scenarios": {
