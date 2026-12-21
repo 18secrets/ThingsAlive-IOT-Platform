@@ -34,6 +34,10 @@ export interface OnboardingReply extends ChatReply {
  * partial result rather than pretending it is whole.
  */
 export const MAX_ROUNDS = 5;
+
+/** Sent when the last round asked for a lookup it cannot have. */
+export const ANSWER_IN_WORDS = 'No more lookups are possible. Answer my question now in plain words from the results '
+  + 'above, and say plainly which part you could not look up.';
 export const MAX_CALLS_PER_ROUND = 5;
 export const DEFAULT_DAILY_TOKEN_LIMIT = 200_000;
 
@@ -248,8 +252,17 @@ export class AssistantService {
         // round looking things up and the person got neither answer (TC #63).
         const system = `${SYSTEM_FOR[profile]}\nToday is ${day} (UTC).`
           + (final ? '\nThis is your last step: answer now from the results above, and say plainly which part you could not look up.' : '');
-        const out = await this.model.generate({ system, turns, tools: final ? [] : offered });
+        let out = await this.model.generate({ system, turns, tools: final ? [] : offered });
         tokens += out.tokens;
+        // Offered no tools, Gemini still asks for one: the history is full of its earlier
+        // calls, and a call is what it was doing. That came back as no text, and the person
+        // was told the step limit was reached with every result already in hand (21 Dec,
+        // a manual question that had found its answer two rounds before). Asked once more,
+        // in words, it answers from what it has.
+        if (final && out.calls.length && !out.text?.trim()) {
+          out = await this.model.generate({ system, turns: [...turns, { role: 'user', text: ANSWER_IN_WORDS }], tools: [] });
+          tokens += out.tokens;
+        }
         if (out.calls.length && !final) {
           const calls = out.calls.slice(0, MAX_CALLS_PER_ROUND);
           turns.push({ role: 'model', calls });
