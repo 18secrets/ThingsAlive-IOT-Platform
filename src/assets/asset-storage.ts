@@ -105,6 +105,14 @@ export class S3AssetStorage implements AssetStorage {
       region: config.region,
       forcePathStyle: true,
       credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
+      // Checksums only where S3 requires one. The SDK's default since 2025 signs a CRC32
+      // into every presigned PUT — the CRC of an empty body, since the bytes are not known
+      // when the URL is made — and a checksum mode into every presigned GET. A store that
+      // honours them refuses the real upload; one that does not know them refuses the
+      // signature (a local S3-compatible store did both, 21 Dec). Neither is wanted for a
+      // URL the browser fills in later; the presigned URL is the integrity boundary here.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
     });
   }
 

@@ -8,10 +8,10 @@ import { AssistantTools } from '../src/assistant/assistant-tools';
 import { RequestScope } from '../src/auth/types/request-scope';
 import { CatalogAuthoringService } from '../src/catalog/services/catalog-authoring.service';
 import { Embedder, EmbeddingRuntime } from '../src/embedding/embedder';
-import { chunkPage, MAX_CHARS } from '../src/manuals/chunker';
+import { chunkPage, MAX_CHARS, runningLines, stripDocument, stripRunningLines } from '../src/manuals/chunker';
 import { EquipmentDocument } from '../src/manuals/equipment-document.entity';
 import { MAX_ATTEMPTS, ManualIndexerService } from '../src/manuals/manual-indexer.service';
-import { ManualService } from '../src/manuals/manual.service';
+import { ManualService, fuse } from '../src/manuals/manual.service';
 import { PageReader } from '../src/manuals/page-reader';
 import { extractPdfText, hasUsefulText } from '../src/manuals/pdf-text';
 import { createApp } from '../src/main';
@@ -204,6 +204,66 @@ describeDb('equipment manuals: upload, read, search and cite', () => {
       expect(chunks.every((c) => c.length <= MAX_CHARS)).toBe(true);
       expect(chunks.every((c) => c.startsWith('Step '))).toBe(true);
       expect(chunks.join('\n')).toBe(long);
+    });
+
+    it('3b. a running header and footer come off every page; the same words inside a page stay', () => {
+      const page = (n: number, body: string) => `ARMY TM 9-6115-672-24P\nMARINE CORPS TM 09244A\n${body}\n${n}-1`;
+      const pages = [
+        page(1, 'Remove the fuel filter element.'),
+        page(2, 'The ARMY TM 9-6115-672-24P lists parts by figure.\nInspect the hose clamps.\nTighten the nuts.\nCheck the seals.\nRefit the cover.'),
+        page(3, 'Drain the radiator.'), page(4, 'Replace the belt.'), page(5, 'Check the oil level.'),
+      ];
+      const running = runningLines(pages);
+      expect(running).toEqual(new Set(['army tm #-#-#-#p', 'marine corps tm #a', '#-#']));
+      expect(stripRunningLines(pages[0], running)).toBe('Remove the fuel filter element.');
+      // In the body, not at an edge: kept, header words and all.
+      expect(stripRunningLines(pages[1], running)).toContain('The ARMY TM 9-6115-672-24P lists parts by figure.');
+      expect(stripRunningLines(pages[1], running)).not.toMatch(/^ARMY/);
+      // Too few pages to call anything running.
+      expect(runningLines(pages.slice(0, 3)).size).toBe(0);
+    });
+
+    it('3b2. a table heading under the page header comes off on the second pass; a page\'s own first line stays', () => {
+      const parts = ['Filter element', 'Hose clamp', 'Fan belt', 'Radiator cap', 'Fuel pump'];
+      // Four header lines, so the table heading is the fifth: past the edge until the header is gone.
+      const pages = parts.map((part, n) => ['TM 9-6115', 'GENERATOR SET', 'MEP-806B', 'CHANGE 2', 'PART NUMBER QTY DESCRIPTION',
+        `${part} ${n + 1} each`, `${part} gasket`, `${part} bolt set`, `${part} washer`, `${part} seal`, `${part} nut`].join('\n'));
+      expect(runningLines(pages).has('part number qty description')).toBe(false);
+      const { pages: out, running } = stripDocument(pages);
+      expect(running.has('part number qty description')).toBe(true);
+      expect(out[0].split('\n')[0]).toBe('Filter element 1 each');
+      expect(out[0].split('\n')).toHaveLength(6);
+    });
+
+    it('3c. an indexed manual\'s passages carry no running header; a scan is judged on the page as printed', async () => {
+      const hdr = 'GENSET OPERATOR MANUAL TM-77\n';
+      bytes = pdf([hdr + COOLANT_PAGE, hdr + BELT_PAGE, hdr + 'Section 8 Battery\nKeep the battery terminals clean and tight.',
+        hdr + 'Section 10 Storage\nDrain the fuel before storing the set for more than 30 days.', hdr.trim()]);
+      const reader = new FakeReader({ 5: `${hdr}Section 11 Wiring\nThe wiring diagram is on the inside of the control box door.` });
+      const id = await classManual('Headed manual', reader);
+      expect(reader.asked).toEqual([[5]]);
+      const texts: string[] = (await owner.query(
+        `SELECT text FROM equipment_document_chunk WHERE document_id = $1 ORDER BY page`, [id])).map((r: { text: string }) => r.text);
+      expect(texts).toHaveLength(5);
+      expect(texts.some((t) => t.includes('GENSET OPERATOR MANUAL'))).toBe(false);
+      expect(texts[4]).toBe('Section 11 Wiring\nThe wiring diagram is on the inside of the control box door.');
+    });
+
+    it('3e. a diagram page — a caption and callout numbers under a wordy header — is indexed from its text, not sent to the reader', async () => {
+      const hdr = 'ARMY TECHNICAL MANUAL GENERATOR SET MAINTENANCE PARTS\n';
+      bytes = pdf([hdr + COOLANT_PAGE, hdr + BELT_PAGE, hdr + 'Figure 4. Housing\n11 8 10 13 12', hdr + 'Section 10 Storage\nDrain the fuel first.']);
+      const reader = new FakeReader({});
+      const id = await classManual('Diagram manual', reader);
+      expect(reader.asked).toEqual([]);
+      const [p3] = await owner.query(`SELECT text, extraction FROM equipment_document_chunk WHERE document_id = $1 AND page = 3`, [id]);
+      expect(p3).toEqual({ text: 'Figure 4. Housing\n11 8 10 13 12', extraction: 'text' });
+    });
+
+    it('3d. upload and download links carry no checksum parameters for the store to trip over', async () => {
+      const put = new URL(await storage.presignPut('documents/x.pdf', 'application/pdf'));
+      const get = new URL(await storage.readUrl('documents/x.pdf'));
+      expect([...put.searchParams.keys()].filter((k) => /checksum/i.test(k))).toEqual([]);
+      expect([...get.searchParams.keys()].filter((k) => /checksum/i.test(k))).toEqual([]);
     });
 
     it('4. indexes text pages as text and the scanned page through the reader, and only the pages asked for', async () => {
@@ -424,6 +484,16 @@ describeDb('equipment manuals: upload, read, search and cite', () => {
       await indexer().runOnce();
       const after = await service().search(acme, gen1, 'fan belt tension');
       expect(new Set(after.hits.filter((h) => h.page === 3).map((h) => h.scope))).toEqual(new Set(['class', 'machine']));
+    });
+
+    it('24b. a query naming a code puts the page printing it first, even when another page reads more like it', () => {
+      const meaning = [{ chunk_id: 'diagram', rank: 1 }, { chunk_id: 'pin-page', rank: 2 }];
+      const words = [{ chunk_id: 'pin-page', rank: 1 }];
+      expect(fuse('078504-000', meaning, [{ chunk_id: 'pin-page', rank: 1 }]).map(([id]) => id)[0]).toBe('pin-page');
+      // Plain words: the branches weigh the same, and agreement still wins.
+      expect(fuse('radiator cap', meaning, words).map(([id]) => id)[0]).toBe('pin-page');
+      expect(fuse('radiator cap', [{ chunk_id: 'a', rank: 1 }], [{ chunk_id: 'b', rank: 1 }]).map(([id]) => id)).toEqual(['a', 'b']);
+      expect(fuse('part 7710', [{ chunk_id: 'a', rank: 1 }], [{ chunk_id: 'b', rank: 1 }]).map(([id]) => id)).toEqual(['b', 'a']);
     });
 
     it('25. a machine with no manuals answers no hits and zero coverage, not an error', async () => {

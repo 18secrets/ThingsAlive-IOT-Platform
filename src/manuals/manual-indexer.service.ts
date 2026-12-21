@@ -4,7 +4,7 @@ import { ASSET_STORAGE, AssetStorage } from '../assets/asset-storage';
 import { EMBEDDING_RUNTIME, Embedder, EmbeddingRuntime } from '../embedding/embedder';
 import { EmbeddingProfile } from '../embedding/embedding.entities';
 import { runTenantSpanning, withTenantId } from '../scope/tenant-session';
-import { chunkPage } from './chunker';
+import { chunkPage, stripDocument, stripRunningLines } from './chunker';
 import { EquipmentDocument } from './equipment-document.entity';
 import { PAGE_READER, PageReader } from './page-reader';
 import { PdfUnreadable, extractPdfText, hasUsefulText } from './pdf-text';
@@ -125,11 +125,16 @@ export class ManualIndexerService implements OnModuleInit, OnModuleDestroy {
 
   /** The PDF's text layer first; Gemini only for the pages that have none. */
   async read(bytes: Buffer): Promise<ReadResult> {
-    const { pages } = await extractPdfText(bytes);
+    const raw = (await extractPdfText(bytes)).pages;
+    // Whether a page is a scan is judged on its text layer as printed; headers and
+    // footers come off only what is indexed. Judged after stripping, every parts diagram
+    // (a caption and callout numbers under the header) counted as a scan, and 26 pages of
+    // one manual went to the reader to come back as the same numbers (21 Dec).
+    const { pages, running } = stripDocument(raw);
     const passages: Passage[] = [];
     const scanned: number[] = [];
     pages.forEach((text, i) => {
-      if (hasUsefulText(text)) chunkPage(text).forEach((t, k) => passages.push({ page: i + 1, ordinal: k, text: t, extraction: 'text' }));
+      if (hasUsefulText(raw[i])) chunkPage(text).forEach((t, k) => passages.push({ page: i + 1, ordinal: k, text: t, extraction: 'text' }));
       else scanned.push(i + 1);
     });
     const pagesText = pages.length - scanned.length;
@@ -149,7 +154,7 @@ export class ManualIndexerService implements OnModuleInit, OnModuleDestroy {
           // cited under a page number that does not say it.
           const answered = [...got.entries()].filter(([page]) => asked.has(page)).sort((a, b) => a[0] - b[0]);
           for (const [page, text] of answered) {
-            const chunks = chunkPage(text);
+            const chunks = chunkPage(stripRunningLines(text, running));
             if (chunks.length) pagesRead++;
             chunks.forEach((t, k) => passages.push({ page, ordinal: k, text: t, extraction: 'read' }));
           }

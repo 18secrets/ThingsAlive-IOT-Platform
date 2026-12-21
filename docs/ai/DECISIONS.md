@@ -1206,6 +1206,14 @@ machine's page should link to the manual itself.
   and say nothing the passages do not say.
 - **Never deleted by the app.** `archived` hides a document; the file and passages stay, so
   a citation made last month still opens at its page.
+- **Running headers come off before indexing** (added after the 21 Dec end-to-end run). A
+  line at a page's top or bottom on ≥20% of pages (digits folded) is the document's, and is
+  removed there only — up to three passes, so a table heading under the header goes too.
+  Whether a page is a scan is still judged on its text as printed. Queries with a digit in
+  them weigh the word branch double: a part number matches or it does not.
+- **Presigned URLs carry no checksum parameters.** The S3 client is built with checksums
+  `WHEN_REQUIRED`; the SDK's newer default signs a CRC into presigned PUT and GET URLs that
+  S3-compatible stores refuse.
 
 ## Open, and blocking something
 

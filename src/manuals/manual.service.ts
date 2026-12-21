@@ -399,16 +399,7 @@ export class ManualService {
         ORDER BY "rank" LIMIT $3`,
       [q, ids, BRANCH_K]);
 
-    const fused = new Map<string, { score: number; by: Set<'meaning' | 'words'> }>();
-    for (const [rows, by] of [[byMeaning, 'meaning'], [byWords, 'words']] as const) {
-      for (const r of rows) {
-        const f = fused.get(r.chunk_id) ?? { score: 0, by: new Set() };
-        f.score += 1 / (RRF_K + r.rank);
-        f.by.add(by);
-        fused.set(r.chunk_id, f);
-      }
-    }
-    const top = [...fused.entries()].sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0])).slice(0, limit);
+    const top = fuse(q, byMeaning, byWords).slice(0, limit);
     if (!top.length) return { query: q, method, hits: [], coverage };
     const chunks: { id: string; document_id: string; page: number; text: string; extraction: 'text' | 'read' }[] = await m.query(
       `SELECT "id", "document_id", "page", "text", "extraction" FROM "equipment_document_chunk" WHERE "id" = ANY ($1::uuid[])`,
@@ -450,6 +441,28 @@ export class ManualService {
       throw new ForbiddenException('A machine\'s manuals are opened inside its account. Open it as that account\'s user.');
     }
   }
+}
+
+/**
+ * Reciprocal-rank fusion of the two branches. A query naming a code — a part number, a
+ * fault code, anything with a digit in it — counts the word branch twice: a code matches
+ * or it does not, and a page that merely reads like one (a diagram's callout numbers)
+ * outranked the only page printing "078504-000" on a tie (21 Dec).
+ */
+export function fuse(
+  query: string, byMeaning: { chunk_id: string; rank: number }[], byWords: { chunk_id: string; rank: number }[],
+): [string, { score: number; by: Set<'meaning' | 'words'> }][] {
+  const wordWeight = /\d/.test(query) ? 2 : 1;
+  const fused = new Map<string, { score: number; by: Set<'meaning' | 'words'> }>();
+  for (const [rows, by, weight] of [[byMeaning, 'meaning', 1], [byWords, 'words', wordWeight]] as const) {
+    for (const r of rows) {
+      const f = fused.get(r.chunk_id) ?? { score: 0, by: new Set<'meaning' | 'words'>() };
+      f.score += weight / (RRF_K + r.rank);
+      f.by.add(by);
+      fused.set(r.chunk_id, f);
+    }
+  }
+  return [...fused.entries()].sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
 }
 
 function view(d: EquipmentDocument): DocumentView {
