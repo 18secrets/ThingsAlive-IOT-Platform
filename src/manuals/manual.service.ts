@@ -13,7 +13,7 @@ import { EMBEDDING_RUNTIME, EmbeddingRuntime } from '../embedding/embedder';
 import { EmbeddingProfile } from '../embedding/embedding.entities';
 import { EquipmentProfile } from '../equipment/equipment-profile.entity';
 import { runTenantSpanning, withTenantSession } from '../scope/tenant-session';
-import { isLegendPage, isNavigationPage } from './chunker';
+import { codeTokens, definitionScore, definitionStart, isLegendPage, isNavigationPage } from './chunker';
 import { DocumentKind, EquipmentDocument } from './equipment-document.entity';
 
 export interface MachineRef { sourceSystem: string; externalId: string }
@@ -36,6 +36,8 @@ export interface DocumentView {
   indexedAt: string | null;
 }
 
+type MatchedBy = 'meaning' | 'words' | 'definition';
+
 export interface ManualHit {
   rank: number;
   documentId: string;
@@ -47,7 +49,8 @@ export interface ManualHit {
   text: string;
   /** `read`: the page is a scan, and this text is a model's transcription of it. */
   extraction: 'text' | 'read';
-  matchedBy: ('meaning' | 'words')[];
+  /** `definition`: a legend line defining the code asked about, or a piece of it. */
+  matchedBy: MatchedBy[];
 }
 
 export interface ManualSearch {
@@ -72,6 +75,10 @@ const NAV_POOL = 40;
  * only when little else matched — still findable, never the first answer to "fuel filter".
  */
 const NAV_WEIGHT = 0.25;
+/** Legend passages put first for a code question — enough for each position of a long one. */
+const DEFINITION_HITS = 4;
+/** A definition needs two characters of the code: a two-letter piece, or two one-letter ones. */
+const DEFINITION_MIN = 2;
 
 /**
  * Equipment manuals (D68): attach, list, open at a page, and search.
@@ -409,7 +416,9 @@ export class ManualService {
       [q, ids, BRANCH_K]);
 
     const pool = fuse(q, byMeaning, byWords).slice(0, NAV_POOL);
-    const top = demote(pool, await this.pagesAboutTheManual(m, q, pool.map(([id]) => id))).slice(0, limit);
+    const ranked = demote(pool, await this.pagesAboutTheManual(m, q, pool.map(([id]) => id)));
+    const lookUp = asksForLegend(q) || isBareCode(q);
+    const top = definitionsFirst(ranked, lookUp ? await this.definitions(m, ids, codeTokens(q)) : []).slice(0, limit);
     if (!top.length) return { query: q, method, hits: [], coverage };
     const chunks: { id: string; document_id: string; page: number; text: string; extraction: 'text' | 'read' }[] = await m.query(
       `SELECT "id", "document_id", "page", "text", "extraction" FROM "equipment_document_chunk" WHERE "id" = ANY ($1::uuid[])`,
@@ -422,7 +431,7 @@ export class ManualService {
       if (!c || !d) return [];
       return [{
         rank: i + 1, documentId: d.id, title: d.title, kind: d.kind, scope: d.scope, page: c.page,
-        text: c.text.length > SNIPPET ? `${c.text.slice(0, SNIPPET)}…` : c.text,
+        text: excerpt(c.text, f.by.has('definition') ? definitionStart(c.text, codeTokens(q)) : 0),
         extraction: c.extraction, matchedBy: [...f.by].sort(),
       }];
     });
@@ -448,6 +457,37 @@ export class ManualService {
     return new Set(pages
       .filter((r) => (contents && isNavigationPage(r.page_text)) || (legend && isLegendPage(r.page_text)))
       .map((r) => r.id));
+  }
+
+  /**
+   * Legend passages defining the codes asked about, best first. Neither branch finds them:
+   * the legend never prints the whole code, and reads nothing like the question. Legend
+   * pages are found by their headings in SQL, confirmed on the whole page here.
+   */
+  private async definitions(m: EntityManager, ids: string[], tokens: string[]): Promise<{ id: string; score: number }[]> {
+    if (!tokens.length) return [];
+    const rows: { id: string; document_id: string; page: number; text: string }[] = await m.query(
+      `WITH legend AS (
+         SELECT "document_id", "page" FROM "equipment_document_chunk"
+          WHERE "document_id" = ANY ($1::uuid[])
+          GROUP BY "document_id", "page"
+         HAVING bool_or("text" ~* '(explanation|abbreviations|glossary|how to use this manual|\(column \(\d+\)\))'))
+       SELECT c."id", c."document_id", c."page", c."text"
+         FROM "equipment_document_chunk" c JOIN legend l USING ("document_id", "page")
+        ORDER BY c."document_id", c."page", c."ordinal"`,
+      [ids]);
+    const pageText = new Map<string, string>();
+    for (const r of rows) {
+      const key = `${r.document_id}:${r.page}`;
+      pageText.set(key, pageText.has(key) ? `${pageText.get(key)}\n${r.text}` : r.text);
+    }
+    return rows
+      .filter((r) => isLegendPage(pageText.get(`${r.document_id}:${r.page}`)!))
+      .map((r) => ({ id: r.id, score: Math.max(...tokens.map((t) => definitionScore(r.text, t))) }))
+      // One letter alone is too common to call a definition of anything.
+      .filter((d) => d.score >= DEFINITION_MIN)
+      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+      .slice(0, DEFINITION_HITS);
   }
 
   private requirePdf(contentType: string): void {
@@ -482,12 +522,12 @@ export class ManualService {
  */
 export function fuse(
   query: string, byMeaning: { chunk_id: string; rank: number }[], byWords: { chunk_id: string; rank: number }[],
-): [string, { score: number; by: Set<'meaning' | 'words'> }][] {
+): [string, { score: number; by: Set<MatchedBy> }][] {
   const wordWeight = /\d/.test(query) ? 2 : 1;
-  const fused = new Map<string, { score: number; by: Set<'meaning' | 'words'> }>();
+  const fused = new Map<string, { score: number; by: Set<MatchedBy> }>();
   for (const [rows, by, weight] of [[byMeaning, 'meaning', 1], [byWords, 'words', wordWeight]] as const) {
     for (const r of rows) {
-      const f = fused.get(r.chunk_id) ?? { score: 0, by: new Set<'meaning' | 'words'>() };
+      const f = fused.get(r.chunk_id) ?? { score: 0, by: new Set<MatchedBy>() };
       f.score += weight / (RRF_K + r.rank);
       f.by.add(by);
       fused.set(r.chunk_id, f);
@@ -509,11 +549,47 @@ export function asksForLegend(query: string): boolean {
   return /\b(codes?|abbreviations?|acronyms?|glossary|definitions?|define|means?|meaning|stands? for|legend|symbols?)\b/i.test(query);
 }
 
+/**
+ * A search that is nothing but codes — "PAOZZ", "SMR code PAOZZ" — is a look-up of what
+ * they mean. The assistant sent exactly that first, got only parts rows, and spent every
+ * step rephrasing (21 Dec). "PAOZZ nut" is a search for the nut.
+ */
+export function isBareCode(query: string): boolean {
+  const codes = codeTokens(query);
+  if (!codes.length) return false;
+  const rest = codes.reduce((s, c) => s.split(c).join(' '), query).replace(/\b(codes?|smr|the|a|an|of|for)\b/gi, ' ');
+  return !/[a-z0-9]/i.test(rest);
+}
+
 /** Contents and legend passages keep NAV_WEIGHT of their score; the rest keep their order. */
 export function demote<T extends { score: number }>(fused: [string, T][], nav: Set<string>): [string, T][] {
   if (!nav.size) return fused;
   const weighted = fused.map(([id, f]) => [id, { ...f, score: nav.has(id) ? f.score * NAV_WEIGHT : f.score }] as [string, T]);
   return weighted.sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
+}
+
+/**
+ * Legend lines that define the code go first: the question was what it means, and they
+ * say. The rest follow in their fused order, each passage once.
+ */
+export function definitionsFirst(
+  ranked: [string, { score: number; by: Set<MatchedBy> }][], defs: { id: string }[],
+): [string, { score: number; by: Set<MatchedBy> }][] {
+  if (!defs.length) return ranked;
+  const fusedById = new Map(ranked);
+  const first = defs.map((d) => {
+    const f = fusedById.get(d.id);
+    return [d.id, { score: f?.score ?? 0, by: new Set<MatchedBy>([...(f?.by ?? []), 'definition']) }] as [string, { score: number; by: Set<MatchedBy> }];
+  });
+  const taken = new Set(defs.map((d) => d.id));
+  return [...first, ...ranked.filter(([id]) => !taken.has(id))];
+}
+
+/** SNIPPET characters of a passage from `from`, marked where it was cut at either end. */
+export function excerpt(text: string, from: number): string {
+  const start = text.length - from < SNIPPET ? Math.max(0, text.length - SNIPPET) : from;
+  const body = text.slice(start, start + SNIPPET);
+  return `${start > 0 ? '…' : ''}${body}${start + SNIPPET < text.length ? '…' : ''}`;
 }
 
 function view(d: EquipmentDocument): DocumentView {

@@ -1221,6 +1221,12 @@ machine's page should link to the manual itself.
   uses every part word in passing. It keeps the same quarter, unless the query asks what a
   code or term means. Never judged on being front matter: a safety summary is front matter
   too. A bare "Legend" is not one — wiring diagrams carry it.
+- **A code question is answered from the legend, piece by piece.** When a query asks what
+  a code means, or is nothing but codes ("PAOZZ"), legend passages whose lines open with the
+  code or a one- or two-character piece of it ("PA", "O", "Z") go first, marked
+  `matchedBy: definition`, their excerpt starting at the definition. A composite code is
+  printed whole nowhere in its legend, so neither branch finds it. Lone page labels ("xi")
+  come off a page's first and last line: the assistant cited them as page numbers.
 - **Presigned URLs carry no checksum parameters.** The S3 client is built with checksums
   `WHEN_REQUIRED`; the SDK's newer default signs a CRC into presigned PUT and GET URLs that
   S3-compatible stores refuse.

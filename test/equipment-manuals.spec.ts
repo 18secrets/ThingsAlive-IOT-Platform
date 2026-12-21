@@ -8,10 +8,10 @@ import { AssistantTools } from '../src/assistant/assistant-tools';
 import { RequestScope } from '../src/auth/types/request-scope';
 import { CatalogAuthoringService } from '../src/catalog/services/catalog-authoring.service';
 import { Embedder, EmbeddingRuntime } from '../src/embedding/embedder';
-import { chunkPage, isLegendPage, isNavigationPage, MAX_CHARS, runningLines, stripDocument, stripRunningLines } from '../src/manuals/chunker';
+import { chunkPage, codePieces, codeTokens, definitionScore, isLegendPage, stripPageLabel, isNavigationPage, MAX_CHARS, runningLines, stripDocument, stripRunningLines } from '../src/manuals/chunker';
 import { EquipmentDocument } from '../src/manuals/equipment-document.entity';
 import { MAX_ATTEMPTS, ManualIndexerService } from '../src/manuals/manual-indexer.service';
-import { ManualService, fuse } from '../src/manuals/manual.service';
+import { ManualService, fuse, isBareCode } from '../src/manuals/manual.service';
 import { PageReader } from '../src/manuals/page-reader';
 import { extractPdfText, hasUsefulText } from '../src/manuals/pdf-text';
 import { createApp } from '../src/main';
@@ -543,6 +543,58 @@ describeDb('equipment manuals: upload, read, search and cite', () => {
       await classManual('Legend manual', null);
       expect((await service().search(acme, gen1, 'air cleaner assembly')).hits[0].page).toBe(2);
       expect((await service().search(acme, gen1, 'what does code AO mean for the air cleaner assembly')).hits[0].page).toBe(1);
+    });
+
+    it('24g. a code is split into the pieces a legend defines, and only an entry at a line\'s start counts', () => {
+      expect(codeTokens('what does SMR code PAOZZ mean')).toEqual(['SMR', 'PAOZZ']);
+      expect(codeTokens('fault P0420 and 1200 rpm, what does this mean')).toEqual(['P0420']);
+      expect(codePieces('PAOZZ')).toEqual(['PAOZZ', 'PA', 'AO', 'OZ', 'ZZ', 'P', 'A', 'O', 'Z']);
+      expect(definitionScore('Code Explanation\nPA\nPB Stocked items; use the NSN.', 'PAOZZ')).toBe(2);
+      // The whole code, counted double; "X" is not an entry here, "XB" is.
+      expect(definitionScore('XB - If an "XB" item is not available from salvage', 'XB')).toBe(4);
+      // In a sentence, not an entry: nothing defined.
+      expect(definitionScore('Order the PA item from the higher category.', 'PAOZZ')).toBe(0);
+    });
+
+    it('24h. asked what a code means, the legend lines defining its pieces come first, marked as definitions', async () => {
+      bytes = pdf([
+        'Group 03\n1 PAOZZ 30554 88-20791 NUT,HEXAGON......6\n2 PAOZZ 30554 88-20792 BOLT......4\n3 PAOZZ 30554 88-20793 WASHER......2',
+        'b. SMR CODE (Column (2)). A five-position code.\nCode Explanation\nPA Stocked items; requisition by NSN.\nKD Part of a kit.',
+        'Maintenance Code\nCode Application/Explanation\nO Unit can remove, replace and use the item.\nZ Nonrepairable. Condemn and dispose.',
+      ]);
+      await classManual('Code manual', null);
+      const hits = (await service().search(acme, gen1, 'what does SMR code PAOZZ mean')).hits;
+      expect(hits.slice(0, 2).map((h) => h.page).sort()).toEqual([2, 3]);
+      expect(hits[0].matchedBy).toContain('definition');
+      expect(hits.map((h) => h.page)).toContain(1);
+      // A bare code is a look-up too — the assistant's first search was exactly this.
+      expect((await service().search(acme, gen1, 'PAOZZ')).hits[0].matchedBy).toContain('definition');
+      // Not a question about a code: no legend lookup, the parts page leads.
+      expect((await service().search(acme, gen1, 'PAOZZ nut')).hits[0].page).toBe(1);
+      expect([isBareCode('PAOZZ'), isBareCode('SMR code PAOZZ'), isBareCode('PAOZZ nut'), isBareCode('fuel filter')])
+        .toEqual([true, true, false, false]);
+    });
+
+    it('24h2. a definition hit\'s excerpt starts at the definition, not the preamble above it', async () => {
+      // Fifteen lines of preamble: past the 900-character excerpt, inside one 1200-character passage.
+      const preamble = ['b. SMR CODE (Column (2)).', ...Array.from({ length: 14 }, (_, i) => `Line ${i + 1}: the source, maintenance and recoverability code is set out below.`)].join('\n');
+      bytes = pdf([`${preamble}\nCode Explanation\nPA Stocked items; requisition by NSN.\nKD Part of a kit.`]);
+      await classManual('Long legend', null);
+      const [hit] = (await service().search(acme, gen1, 'what does PAOZZ mean')).hits;
+      expect(hit.matchedBy).toContain('definition');
+      expect(hit.text).toContain('PA Stocked items; requisition by NSN.');
+      expect(hit.text.startsWith('…')).toBe(true);
+      expect(hit.text).not.toContain('Line 1:');
+      // The same passage found by its words starts at the top.
+      expect((await service().search(acme, gen1, 'recoverability code explained')).hits[0].text.startsWith('b. SMR CODE')).toBe(true);
+    });
+
+    it('24i. a page\'s own label comes off its first or last line, and nothing else that looks like a number', () => {
+      expect(stripPageLabel('xi\nCode Explanation\nAO - Assembled by unit')).toBe('Code Explanation\nAO - Assembled by unit');
+      expect(stripPageLabel('Torque the bolts.\nTighten to 45 Nm.\n12\n')).toBe('Torque the bolts.\nTighten to 45 Nm.');
+      expect(stripPageLabel('Step 1\n12\nStep 2')).toBe('Step 1\n12\nStep 2');
+      const { pages } = stripDocument(['iv\nCooling', 'v\nFuel', 'vi\nBelts', 'vii\nOil']);
+      expect(pages).toEqual(['Cooling', 'Fuel', 'Belts', 'Oil']);
     });
 
     it('25. a machine with no manuals answers no hits and zero coverage, not an error', async () => {

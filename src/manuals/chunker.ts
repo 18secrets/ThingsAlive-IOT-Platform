@@ -68,6 +68,30 @@ export function runningLines(pages: string[]): Set<string> {
 
 /** The page without its running lines — removed only near its edges, so the same words in the body stay. */
 export function stripRunningLines(page: string, running: Set<string>): string {
+  return stripPageLabel(stripRunning(page, running));
+}
+
+/** A line that is only a page label: "xi", "12". */
+const PAGE_LABEL = /^([ivxlc]{1,7}|\d{1,4})$/i;
+
+/**
+ * The page's own label, when it is the first or last line. Every page's differs, so no
+ * running rule catches it, and the assistant cited it: "p. xi" for PDF page 15, where
+ * the link opens somewhere else (21 Dec). A chapter label ("9-1") repeats in shape and
+ * goes as a running line already.
+ */
+export function stripPageLabel(page: string): string {
+  const lines = page.split('\n');
+  const at = (i: number) => (lines[i] ?? '').trim();
+  const first = lines.findIndex((l) => l.trim());
+  if (first >= 0 && PAGE_LABEL.test(at(first))) lines.splice(first, 1);
+  let last = lines.length - 1;
+  while (last >= 0 && !at(last)) last--;
+  if (last >= 0 && PAGE_LABEL.test(at(last))) lines.splice(last, 1);
+  return lines.join('\n').trim();
+}
+
+function stripRunning(page: string, running: Set<string>): string {
   if (!running.size) return page;
   const lines = page.split('\n');
   const body = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.trim());
@@ -88,9 +112,9 @@ export function stripDocument(pages: string[]): { pages: string[]; running: Set<
     const found = [...runningLines(out)].filter((k) => !running.has(k));
     if (!found.length) break;
     found.forEach((k) => running.add(k));
-    out = out.map((p) => stripRunningLines(p, running));
+    out = out.map((p) => stripRunning(p, running));
   }
-  return { pages: out, running };
+  return { pages: out.map(stripPageLabel), running };
 }
 
 /** A whole line that is a contents heading — not a body sentence that mentions one. */
@@ -131,6 +155,63 @@ const LEGEND_COLUMN = /\(column \(\d+\)\)/i;
 export function isLegendPage(text: string): boolean {
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
   return lines.some((l) => LEGEND_HEADING.test(l)) || lines.some((l) => LEGEND_COLUMN.test(l));
+}
+
+/**
+ * The codes in what someone typed: an upper-case run of 2–10 letters and digits with two
+ * letters, or a letter and a digit — PAOZZ, XB, P0420. Capitals on purpose: "what does
+ * this mean" holds no code, and a lower-case word is a word. A bare number is a quantity
+ * or a part number, which the word branch already finds.
+ */
+export function codeTokens(query: string): string[] {
+  const found: string[] = query.match(/\b[A-Z0-9]{2,10}\b/g) ?? [];
+  return [...new Set(found.filter((t) => {
+    const letters = t.replace(/[^A-Z]/g, '').length;
+    return letters >= 2 || (letters === 1 && t.length > 1);
+  }))];
+}
+
+/**
+ * A code and the pieces a legend may define it by: itself, then every run of one or two
+ * characters in it. A composite code is explained a position at a time — the Army's
+ * "PAOZZ" is "PA" in one table, "O" in the next, "Z" in a third (21 Dec), and the whole
+ * code is printed nowhere in the legend.
+ */
+export function codePieces(token: string): string[] {
+  const pieces = new Set<string>([token]);
+  for (const size of [2, 1]) {
+    for (let i = 0; i + size <= token.length; i++) pieces.add(token.slice(i, i + size));
+  }
+  return [...pieces];
+}
+
+/**
+ * How much of a code a legend passage defines: the summed length of the pieces that open
+ * a line as its entry — "PA", "AO - (Assembled…", "Z Nonrepairable." — with the whole code
+ * counted double. A piece in the middle of a sentence defines nothing.
+ */
+export function definitionScore(text: string, token: string): number {
+  const lines = text.split('\n').map((l) => l.trim());
+  let score = 0;
+  for (const piece of codePieces(token)) {
+    const entry = new RegExp(`^${piece}\\*{0,2}(\\s*[-–:]\\s*|\\s+|$)`);
+    if (lines.some((l) => entry.test(l))) score += piece === token ? piece.length * 2 : piece.length;
+  }
+  return score;
+}
+
+/**
+ * Where in a passage its first definition of the code begins — the line it opens, less a
+ * line of heading above it — or 0. An excerpt from the passage's start cut off the
+ * definitions on a page that opens with a long preamble, and the assistant searched four
+ * more times for a "PA" it had been sent without its meaning (21 Dec).
+ */
+export function definitionStart(text: string, tokens: string[]): number {
+  const lines = text.split('\n');
+  const pieces = tokens.flatMap(codePieces).filter((p) => p.length > 1 || tokens.length === 0);
+  const at = lines.findIndex((l) => pieces.some((p) => new RegExp(`^${p}\\*{0,2}(\\s*[-–:]\\s*|\\s+|$)`).test(l.trim())));
+  if (at <= 0) return 0;
+  return lines.slice(0, Math.max(0, at - 1)).reduce((n, l) => n + l.length + 1, 0);
 }
 
 function split(text: string, on: RegExp): string[] {
