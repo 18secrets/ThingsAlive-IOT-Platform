@@ -572,7 +572,30 @@ describeDb('equipment manuals: upload, read, search and cite', () => {
     });
   });
 
-  // Last: it takes the schema down past this migration.
+  it('35b. an upload that never finished can be archived, a library one or a machine\'s', async () => {
+    const lib = await service().issueClassUpload(platform, CLASS, { title: 'abandoned', kind: 'manual', contentType: 'application/pdf' });
+    expect((await service().archiveClass(platform, CLASS, lib.document.id)).status).toBe('archived');
+    const own = await service().issueMachineUpload(acme, gen1, { title: 'abandoned', kind: 'manual', contentType: 'application/pdf' });
+    expect((await service().archiveMachine(acme, gen1, own.document.id)).status).toBe('archived');
+    // Still refused: a document past the upload with no object behind it.
+    await expect(owner.query(`UPDATE equipment_document SET status = 'queued' WHERE id = $1`, [lib.document.id]))
+      .rejects.toThrow(/an archived document stays archived/);
+    await expect(owner.query(
+      `INSERT INTO equipment_document (scope, class_slug, title, kind, uploaded_by, status) VALUES ('class', $1, 'x', 'manual', 'u', 'queued')`, [CLASS],
+    )).rejects.toThrow(/ck_equipment_document_confirmed/);
+  });
+
+  // Last two: they take the schema down past these migrations.
+  it('35c. the archive-unconfirmed migration comes down, refusing while an archived upload has no file, and goes back up', async () => {
+    await service().issueClassUpload(platform, CLASS, { title: 'abandoned', kind: 'manual', contentType: 'application/pdf' })
+      .then((u) => service().archiveClass(platform, CLASS, u.document.id));
+    await expect(undoMigrationNamed(owner, 'EquipmentDocumentArchiveUnconfirmed1767710000000')).rejects.toThrow(/ck_equipment_document_confirmed/);
+    await owner.query(`DELETE FROM equipment_document`);
+    await undoMigrationNamed(owner, 'EquipmentDocumentArchiveUnconfirmed1767710000000');
+    expect((await owner.query(`SELECT name FROM migrations ORDER BY id DESC LIMIT 1`))[0].name).toBe(MIGRATION);
+    await owner.runMigrations({ transaction: 'all' });
+  });
+
   it('36. the migration comes down cleanly and goes back up', async () => {
     await undoMigrationNamed(owner, MIGRATION);
     const [t] = await owner.query(`SELECT to_regclass('equipment_document') AS d, to_regclass('equipment_document_chunk') AS c`);

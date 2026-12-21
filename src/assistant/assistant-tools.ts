@@ -576,7 +576,8 @@ export class AssistantTools {
           + 'documents uploaded for that machine — and returns passages, each with the document title and page. '
           + 'Use it for how to inspect, adjust, repair or service the machine, for limits and part numbers the manual '
           + 'states, and to back a recommendation with what the manual says. Quote or closely follow the passages and '
-          + 'cite each as (title, p. N); say nothing the passages do not say. `extraction: "read"` means the page was a '
+          + 'cite each as (title, p. N) where N is the hit\'s `page` — the PDF page the manual link opens at, not a '
+          + 'page label printed in the text such as "11-1". Say nothing the passages do not say. `extraction: "read"` means the page was a '
           + 'scan transcribed by a model: say so when quoting a number from one. With no hits, say the attached '
           + 'manuals do not cover it, and use `coverage` to say how many manuals there are and whether any are still '
           + 'being read.',
