@@ -3,6 +3,7 @@ import { AlertModule } from '../alert/alert.module';
 import { DeviceHealthModule } from '../device-health/device-health.module';
 import { EquipmentModule } from '../equipment/equipment.module';
 import { GeofenceModule } from '../geofence/geofence.module';
+import { ManualsModule } from '../manuals/manuals.module';
 import { IncidentModule } from '../incident/incident.module';
 import { InventoryModule } from '../inventory/inventory.module';
 import { OnboardingStatusModule } from '../onboarding/onboarding-status.module';
@@ -17,7 +18,7 @@ import { ASSISTANT_DAILY_LIMIT, AssistantService, DEFAULT_DAILY_TOKEN_LIMIT } fr
 @Module({
   imports: [
     EquipmentModule, GeofenceModule, AlertModule, DeviceHealthModule, IncidentModule, WorkModule, PageModule, InventoryModule,
-    OnboardingStatusModule,
+    OnboardingStatusModule, ManualsModule,
   ],
   controllers: [AssistantController],
   providers: [

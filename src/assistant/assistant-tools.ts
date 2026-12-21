@@ -8,6 +8,7 @@ import { LinkState } from '../device-health/services/link-health';
 import { DEFAULT_LOOK_BACK_DAYS } from '../device-health/services/device-health.service';
 import { EquipmentService } from '../equipment/services/equipment.service';
 import { GeofenceTracker } from '../geofence/geofence-tracker.service';
+import { ManualService } from '../manuals/manual.service';
 import { GeofenceService } from '../geofence/geofence.service';
 import { violates } from '../geofence/geometry';
 import { PlantService } from '../equipment/services/plant.service';
@@ -133,6 +134,7 @@ export class AssistantTools {
     ds: DataSource,
     geofences: GeofenceService,
     visits: GeofenceTracker,
+    manuals: ManualService,
   ) {
     this.ds = ds;
     /**
@@ -566,6 +568,38 @@ export class AssistantTools {
         run: async (scope, a, ctx) => {
           const page = await pages.machinePage(scope, { sourceSystem: str(a.sourceSystem) ?? '', externalId: str(a.code) ?? '' });
           return forMenu(page, ctx.pages ?? null);
+        },
+      },
+      {
+        name: 'search_manuals',
+        description: 'Searches the manuals attached to one machine — its machine type\'s manuals from the library and '
+          + 'documents uploaded for that machine — and returns passages, each with the document title and page. '
+          + 'Use it for how to inspect, adjust, repair or service the machine, for limits and part numbers the manual '
+          + 'states, and to back a recommendation with what the manual says. Quote or closely follow the passages and '
+          + 'cite each as (title, p. N) where N is the hit\'s `page` — the PDF page the manual link opens at, not a '
+          + 'page label printed in the text such as "11-1". Say nothing the passages do not say. `extraction: "read"` means the page was a '
+          + 'scan transcribed by a model: say so when quoting a number from one. A hit matched by `definition` is a '
+          + 'legend line defining the code asked about or one position of it (a code like PAOZZ is explained as PA, '
+          + 'then O, then Z): explain the code position by position from those lines. With no hits, say the attached '
+          + 'manuals do not cover it, and use `coverage` to say how many manuals there are and whether any are still '
+          + 'being read.',
+        parameters: {
+          type: 'object',
+          properties: {
+            code: { type: 'string', description: 'The machine code, from list_equipment.' },
+            sourceSystem: { type: 'string', description: 'From list_equipment. Leave out to find the machine by code.' },
+            query: { type: 'string', description: 'What to look for, in the manual\'s words where possible, e.g. "coolant temperature high" or "fan belt tension".' },
+          },
+          required: ['code', 'query'],
+        },
+        capability: 'catalog.read',
+        profiles: ASK,
+        run: async (scope, a, _ctx) => {
+          const code = str(a.code) ?? '';
+          const sourceSystem = str(a.sourceSystem)
+            ?? (await equipment.list(scope, {})).find((e) => e.externalId === code)?.sourceSystem
+            ?? '';
+          return manuals.search(scope, { sourceSystem, externalId: code }, str(a.query) ?? '', 6);
         },
       },
       {

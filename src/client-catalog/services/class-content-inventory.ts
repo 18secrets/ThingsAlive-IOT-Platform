@@ -64,6 +64,11 @@ export const CLASS_CONTENT_INVENTORY: ClassContentEntry[] = [
       + 'row and the one object it names, never a copy of the bytes; only its anchors are copied',
   },
   {
+    table: 'equipment_document', disposition: 'exclude',
+    reason: 'a library class manual is platform-owned and read in place by every account holding the class (D68); '
+      + 'a copy per account would be the same PDF and passages N times, and an archived manual would linger in them',
+  },
+  {
     table: 'class_request', disposition: 'exclude',
     reason: 'an account asking for a class the library lacks (OB-6); published_class_slug only points at '
       + 'the class that answered it, so the row is the account\'s own record, not class content a grant copies',

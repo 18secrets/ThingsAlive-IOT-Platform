@@ -19,6 +19,7 @@ import { LibraryEmbeddingService } from './library-embedding.service';
       useFactory: () => new OnnxEmbeddingRuntime(process.env.EMBEDDING_MODEL_DIR?.trim() || DEFAULT_MODEL_DIR),
     },
   ],
-  exports: [LibraryEmbeddingService],
+  // The runtime too: equipment manuals embed their passages with the same pinned model (D68).
+  exports: [LibraryEmbeddingService, EMBEDDING_RUNTIME],
 })
 export class EmbeddingModule {}
