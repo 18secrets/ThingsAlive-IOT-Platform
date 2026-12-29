@@ -1,3 +1,83 @@
+diff --git a/src/Store.cpp b/src/Store.cpp
+index 3e4937e..819be46 100644
+--- a/src/Store.cpp
++++ b/src/Store.cpp
+@@ -15,6 +15,7 @@
+ */
+ 
+ #include "Store.h"
++#include <vector>
+ #include <string>
+ #include <map>
+ #include <vector>
+@@ -304,14 +305,20 @@ Napi::Value Store::multiPut(const Napi::CallbackInfo &info) {
+     size_t containerCount;
+     GSResult ret;
+     Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+-    if (info.Length() != 1 || !info[0].IsObject()) {
++    if (info.Length() < 1 || info.Length() > 2 || !info[0].IsObject()) {
+         PROMISE_REJECT_WITH_STRING(deferred, env, "Wrong arguments", mStore)
+     }
+ 
+     Napi::Object objNapi = info[0].As<Napi::Object>();
+     Napi::Array objProp = objNapi.GetPropertyNames();
+     containerCount = objProp.Length();
+-    GSContainer *containerPtr;
++    GSContainer *containerPtr = NULL;
++    // multiPut(rows, true): the caller promises every container has the first one's
++    // columns, so only the first is looked up. Without it each container costs two
++    // round trips before a single row is sent.
++    const bool sameSchema = info.Length() == 2 && info[1].IsBoolean() &&
++            info[1].As<Napi::Boolean>().Value();
++    std::vector<int> typeList;
+ 
+     const char **listContainerName = NULL;
+     int *listRowContainerCount = NULL;
+@@ -353,6 +360,7 @@ Napi::Value Store::multiPut(const Napi::CallbackInfo &info) {
+             PROMISE_REJECT_WITH_STRING(deferred, env,
+                     "Memory allocation error", mStore)
+         }
++        if (i == 0 || !sameSchema) {
+         ret = gsGetContainerGeneral(mStore, listContainerName[i],
+                 &containerPtr);
+         if (!GS_SUCCEEDED(ret) || containerPtr == NULL) {
+@@ -370,10 +378,11 @@ Napi::Value Store::multiPut(const Napi::CallbackInfo &info) {
+             PROMISE_REJECT_WITH_ERROR_CODE(deferred, env, ret, mStore)
+         }
+ 
+-        int* typeList = new int[containerInfo.columnCount]();
++        typeList.assign(containerInfo.columnCount, 0);
+         for (int t = 0; t < static_cast<int>(containerInfo.columnCount); t++) {
+             typeList[t] = containerInfo.columnInfoList[t].type;
+         }
++        }
+         for (int k = 0; k < listRowContainerCount[i]; k++) {
+             GSRow *row;
+             ret = gsCreateRowByContainer(containerPtr, &row);
+@@ -386,7 +395,6 @@ Napi::Value Store::multiPut(const Napi::CallbackInfo &info) {
+             Napi::Value oneValue = arrOfContainer[k];
+             Napi::Array arrayOneRow = oneValue.As<Napi::Array>();
+             if (!oneValue.IsArray()) {
+-                delete []typeList;
+                 PROMISE_REJECT_WITH_STRING(deferred, env,
+                     "Expected an array as rowList", mStore)
+             }
+@@ -395,7 +403,6 @@ Napi::Value Store::multiPut(const Napi::CallbackInfo &info) {
+                 try {
+                     Util::toField(env, &oneVal, row, j, typeList[j]);
+                 } catch (const Napi::Error &e) {
+-                    delete []typeList;
+                     freeMemoryDataMultiPut(listContainerName,
+                             listRowContainerCount, entryList, allRowList,
+                             containerCount);
+@@ -404,7 +411,6 @@ Napi::Value Store::multiPut(const Napi::CallbackInfo &info) {
+             }
+             allRowList[i][k] = row;
+         }
+-        delete []typeList;
+         entryList[i].containerName = listContainerName[i];
+         entryList[i].rowCount = listRowContainerCount[i];
+         entryList[i].rowList = (void* const*)allRowList[i];
 diff --git a/src/StoreFactory.cpp b/src/StoreFactory.cpp
 index f698cb7..485fe11 100644
 --- a/src/StoreFactory.cpp

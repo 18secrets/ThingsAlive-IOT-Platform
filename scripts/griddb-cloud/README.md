@@ -50,4 +50,27 @@ Against a local GridDB 5.6.0 CE, with the Community library:
 | Published | https provider | Node aborts (exit 134) |
 | Patched | https provider | throws `123002`, Node carries on |
 
-Not checked yet: anything native against Cloud, and the Enterprise library.
+## Against GridDB Cloud (29 Dec 2026)
+
+From a laptop in India to the Singapore instance (TCP round trip 80-90 ms), with the
+Enterprise C library 6.0.0 and the patched client. x86_64 is emulated on that laptop; the
+native times below are dominated by the network.
+
+| Native client | Time |
+|---|---|
+| Container lookup | 139 ms |
+| Write 1 reading / 1,000 readings to one container | 276 / 346 ms |
+| 30 containers, one at a time | 8.7 s |
+| 30 containers, one `multiPut` | 10.1 s |
+| 30 containers, one `multiPut` without the binding's lookups | 6.7 s |
+
+| Web API (`webapi.mjs`) | Time |
+|---|---|
+| 30 containers, 30 parallel requests, 1 or 30 readings each | 266 ms |
+| 30 containers, one `PUT /containers/rows` | 325 ms (one run) |
+
+**Every native call blocks Node.** During ten lookups (1,375 ms) a 5 ms timer ran 0 times. The
+source has no async worker, and neither does the published binary (no `napi_create_async_work`).
+
+Not checked: any of this from Railway (about 220 ms per round trip to Singapore), Web API
+reads, and how requests are counted against 10,000 per 10 minutes.

@@ -26,13 +26,14 @@ RUN curl -fsSL -o /tmp/n.tgz https://github.com/griddb/node-api/archive/${NODE_A
 # The Enterprise C library, when its RPM has been put in ee-lib/. libgridstore_advanced is
 # what adds TLS and the https provider. /opt/ee comes first on the library path.
 COPY ee-lib/ /tmp/ee-lib/
-RUN mkdir -p /opt/ee && cd /opt/ee \
- && for f in $(find /tmp/ee-lib -name '*c-lib*.rpm'); do rpm2cpio "$f" | cpio -idm --quiet; done \
- && find /opt/ee -name 'libgridstore*.so*' -exec cp -P {} /opt/ee/ \; ; \
+# Only the real files are taken: the RPM's own links are absolute and point outside /opt/ee.
+RUN set -e; mkdir -p /opt/ee/rpm; cd /opt/ee/rpm; \
+    for f in $(find /tmp/ee-lib -name '*c-lib*.rpm'); do rpm2cpio "$f" | cpio -idm --quiet; done; \
     for l in libgridstore libgridstore_advanced; do \
-      f=$(ls /opt/ee/$l.so.0.* 2>/dev/null | head -1); [ -z "$f" ] || ln -sf "$(basename $f)" /opt/ee/$l.so.0; \
-      [ -z "$f" ] || ln -sf "$(basename $f)" /opt/ee/$l.so; done; true
+      f=$(find /opt/ee/rpm -type f -name "$l.so.0.*" | head -1); \
+      if [ -n "$f" ]; then cp "$f" /opt/ee/$l.so.0; ln -s $l.so.0 /opt/ee/$l.so; fi; \
+    done
 ENV LD_LIBRARY_PATH=/opt/ee:/usr/lib/x86_64-linux-gnu
 WORKDIR /probe
-COPY probe.js ./
+COPY probe.js fleet.js ./
 CMD ["node", "probe.js"]
