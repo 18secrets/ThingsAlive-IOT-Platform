@@ -1257,10 +1257,14 @@ and writes; that is a separate decision, to be taken on measurements from Railwa
   does.** `griddb-copy` carries readings there beforehand and back afterwards. It takes each
   container's write lock, keeps whichever copy of a reading arrived later, skips a month
   whose counts agree, and may be run again at any time, in either direction.
-- **Cloud's allowance counts sensors, not web requests** (measured 29 December): 10,000 per
-  ten minutes, counted per container in blocks on the clock's ten-minute marks, and a block
-  over it has nearly everything in the next refused (`TXN_DENY_REQUEST`). Development used about
-  18,900, over half of it the demo's positions. So what the catalog can answer is not asked
+- **Cloud's allowance is not counted in web requests** (measured 29 December): the plan says
+  10,000 per ten minutes, in blocks on the clock's ten-minute marks, and a block over it has
+  nearly everything in the next refused (`TXN_DENY_REQUEST`). About 7,000 web requests holding
+  some 21,000 container operations were over it; about 4,200 container operations in one
+  block were not, and about 3,700 in another were. So some operations count more than once,
+  and which is not known: Toshiba has to say. Until then no figure is a safe one, and Cloud
+  stays switched off. Development used about 18,900 container operations, over half of it the
+  demo's positions. So what the catalog can answer is not asked
   of GridDB, and a simulator's new readings are not looked up before they are written.
 - **Limits found by trying:** 10 queries in a request (an eleventh is refused), at least 200
   containers in a write. A request that names one missing container is refused whole, so
