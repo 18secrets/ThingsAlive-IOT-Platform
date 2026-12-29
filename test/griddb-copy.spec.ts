@@ -68,6 +68,17 @@ describeDb('copying readings between two GridDBs (D69)', () => {
     expect(cloud.db.held(tenantId, 'IM1', 'volts', at(1))?.value).toBe(50);
   });
 
+  it('a month too large for one piece is carried a day at a time, whole', async () => {
+    const start = Date.UTC(2026, 9, 1);
+    await put(home, Array.from({ length: 10_001 }, (_, i) => r('minute', new Date(start + i * 60_000), i)));
+    const writes: number[] = [];
+    const write = cloud.write;
+    cloud.write = async (rows) => { if (rows[0].signal === 'minute') writes.push(rows.length); return write(rows); };
+    expect((await copyReadings(ds, home, cloud)).problems).toEqual([]);
+    expect(writes).toEqual([...Array(6).fill(1440), 10_001 - 6 * 1440]);
+    expect(cloud.db.all()).toEqual(home.db.all());
+  });
+
   it('two copies at once both finish, and nothing is doubled or lost', async () => {
     const both = await Promise.allSettled([copyReadings(ds, home, cloud), copyReadings(ds, home, cloud)]);
     expect(both.map((x) => (x.status === 'fulfilled' ? x.value.problems : x.reason))).toEqual([[], []]);
