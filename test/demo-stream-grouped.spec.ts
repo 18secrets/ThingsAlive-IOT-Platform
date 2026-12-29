@@ -1,6 +1,6 @@
 import { DataSource } from 'typeorm';
 import { CADENCE_SECONDS, DEMO_TENANT, seedDemo, topUpDemo } from '../src/database/seeds/seed-demo';
-import { telemetry } from '../src/telemetry/store/telemetry-store.factory';
+import { GriddbTelemetryStore } from '../src/telemetry/store/griddb-telemetry-store';
 import { createTestDataSource, describeDb } from './db';
 import { memoryGridDb } from './support/memory-griddb';
 
@@ -24,7 +24,8 @@ describeDb('the demo top-up writes a machine at a time', () => {
   afterAll(async () => { jest.restoreAllMocks(); await owner?.destroy(); });
 
   it('one write per machine that is reporting, holding every reading of the round', async () => {
-    const insert = jest.spyOn(telemetry, 'insertReadings');
+    // On the class: `telemetry` is a proxy that hands out a bound copy, so a spy on it is never seen.
+    const insert = jest.spyOn(GriddbTelemetryStore.prototype, 'insertReadings');
     const { written } = await topUpDemo(owner, { now: LATER, env: ENABLED });
     const batches = insert.mock.calls.map(([, rows]) => rows);
     expect(batches).toHaveLength(Object.keys(written).length);
