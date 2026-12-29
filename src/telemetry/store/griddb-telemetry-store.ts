@@ -452,16 +452,20 @@ export class GriddbTelemetryStore implements TelemetryStore {
     }
     let newest: Date | null = null;
     const { notAfter } = opts;
-    for (const row of await this.each([...bySeries(months).values()], (list) => this.newestIn(list, new Date(0), notAfter))) {
-      if (row && (!newest || row.at > newest)) newest = row.at;
-    }
+    const found = await this.each([...bySeries(months).values()], async (list) => {
+      // Nothing after `notAfter`: the catalog's last_at is the answer, as above, and GridDB
+      // need not be asked. The demo's positions ask this of every signal every minute (D69).
+      const last = new Date(most(list.map((mo) => mo.last_at.getTime())));
+      return last <= notAfter ? last : (await this.newestIn(list, new Date(0), notAfter))?.at;
+    });
+    for (const at of found) if (at && (!newest || at > newest)) newest = at;
     return newest;
   }
 
   // ------------------------------------------------- writes
 
-  async insertReadings(m: Queryable, rows: NewReading[]): Promise<number> {
-    return this.put(m, rows, 'first');
+  async insertReadings(m: Queryable, rows: NewReading[], opts: { reproducible?: boolean } = {}): Promise<number> {
+    return this.put(m, rows, 'first', opts.reproducible);
   }
 
   async insertImported(
@@ -543,7 +547,7 @@ export class GriddbTelemetryStore implements TelemetryStore {
    * rolls back, GridDB keeps the readings and a retry counts them as duplicates; they are
    * never lost (Tapas, 3 Dec, recorded in D65).
    */
-  private async put(m: Queryable, rows: NewReading[], rule: 'first' | 'latest' | 'add'): Promise<number> {
+  private async put(m: Queryable, rows: NewReading[], rule: 'first' | 'latest' | 'add', reproducible = false): Promise<number> {
     if (!rows.length) return 0;
     const writer = this.writer;
     const byContainer = new Map<string, NewReading[]>();
@@ -561,8 +565,11 @@ export class GriddbTelemetryStore implements TelemetryStore {
     let inserted = 0;
     const out: MirrorReading[] = [];
     try {
-      const stored = await this.each(names, (name) => {
+      const newest = reproducible ? await this.newestListed(m, rows) : null;
+      const stored = await this.each(names, async (name) => {
         const list = byContainer.get(name)!;
+        // Read under the locks, so nobody has added to these series since.
+        if (newest && list.every((r) => r.at.getTime() > (newest.get(seriesId(r)) ?? -Infinity))) return [];
         const first = list[0];
         const month = new Date(Date.UTC(first.at.getUTCFullYear(), first.at.getUTCMonth(), 1));
         const lo = new Date(least(list.map((r) => r.at.getTime())));
@@ -606,6 +613,19 @@ export class GriddbTelemetryStore implements TelemetryStore {
        UPDATE griddb_mirror_state g SET failing_since = NULL, last_error = NULL FROM s WHERE g.id = s.id`, [],
     );
     return inserted;
+  }
+
+  /** The newest reading the catalog lists for each series of a batch. */
+  private async newestListed(m: Queryable, rows: NewReading[]): Promise<Map<string, number>> {
+    const listed: { tenant_id: string; imei: string; signal: string; last_at: Date }[] = await m.query(
+      `SELECT "tenant_id", "imei", "signal", max("last_at") AS last_at FROM "telemetry_series_month"
+        WHERE "tenant_id" = ANY($1::text[]) AND "imei" = ANY($2::text[]) AND "signal" = ANY($3::text[])
+        GROUP BY 1, 2, 3`,
+      [unique(rows.map((r) => r.tenantId)), unique(rows.map((r) => r.imei)), unique(rows.map((r) => r.signal))],
+    );
+    return new Map(listed.map((r) => [
+      seriesId({ tenantId: r.tenant_id, imei: r.imei, signal: r.signal }), new Date(r.last_at).getTime(),
+    ]));
   }
 
   // ------------------------------------------------- the two building blocks
@@ -711,6 +731,8 @@ export class GriddbTelemetryStore implements TelemetryStore {
 }
 
 type TaggedRow = SeriesRow & { imei: string; signal: string };
+
+const seriesId = (r: SeriesKey): string => JSON.stringify([r.tenantId, r.imei, r.signal]);
 
 const key = (tenantId: string, mo: { imei: string; signal: string }): SeriesKey => ({ tenantId, imei: mo.imei, signal: mo.signal });
 const unique = <V>(xs: V[]): V[] => [...new Set(xs)];
