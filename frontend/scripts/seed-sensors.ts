@@ -4,13 +4,14 @@
  * REST API the console itself calls. Idempotent — safe to re-run; existing
  * categories/sensors (matched by name) are left alone.
  *
- * Run with: npx tsx scripts/seed-sensors.ts
+ * Run with: SEED_EMAIL=... SEED_PASSWORD=... npx tsx scripts/seed-sensors.ts
  */
 import { INITIAL_SENSORS } from '../src/data/mockData';
 
 const BASE_URL = process.env.VITE_API_BASE_URL ?? 'http://localhost:8080/api/v1';
-const EMAIL = 'support@thingsalive.io';
-const PASSWORD = 'Admin@2026!!';
+const EMAIL = process.env.SEED_EMAIL;
+const PASSWORD = process.env.SEED_PASSWORD;
+if (!EMAIL || !PASSWORD) throw new Error('Set SEED_EMAIL and SEED_PASSWORD to an account that may write the device catalog.');
 
 async function main() {
   const signIn = await fetch(`${BASE_URL}/auth/sign-in`, {
