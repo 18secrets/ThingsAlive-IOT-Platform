@@ -3,8 +3,8 @@
  * Can griddb-node-api reach GridDB Cloud over its public route, and how fast is it?
  *
  * Uses the platform's own container shape (D65) and call sequence (lookup, multiPut,
- * commit), so the timings say what the platform would feel. It creates one container of
- * its own, named ta2_probe_<time>, and drops it. It touches nothing else.
+ * commit), so the timings say what the platform would feel. It creates containers of
+ * its own, named ta2_probe_<time>..., and drops them. It touches nothing else.
  */
 const fs = require('fs');
 const env = process.env;
@@ -22,7 +22,7 @@ if (env.GRIDDB_CONNECTION_ROUTE) props.connectionRoute = env.GRIDDB_CONNECTION_R
 if (env.GRIDDB_SSL_MODE) props.sslMode = env.GRIDDB_SSL_MODE;
 
 // The client has no timeout of its own, and a blocked port hangs rather than fails.
-const LIMIT_S = Number(env.PROBE_TIMEOUT_S ?? 120);
+const LIMIT_S = Number(env.PROBE_TIMEOUT_S ?? 300);
 setTimeout(() => { console.error(`FAIL: no answer within ${LIMIT_S} s (allow-list, route or port)`); process.exit(1); }, LIMIT_S * 1000).unref();
 
 const griddb = require('griddb-node-api');
@@ -50,8 +50,8 @@ async function main() {
 
   const store = griddb.StoreFactory.getInstance().getStore(props);
   const name = `ta2_probe_${Date.now()}`;
-  const info = new griddb.ContainerInfo({
-    name,
+  const infoFor = (n) => new griddb.ContainerInfo({
+    name: n,
     columnInfoList: [
       ['source_timestamp', griddb.Type.TIMESTAMP], ['value', griddb.Type.DOUBLE], ['unit', griddb.Type.STRING],
       ['received_at', griddb.Type.TIMESTAMP], ['source', griddb.Type.STRING],
@@ -62,7 +62,8 @@ async function main() {
   const t = Date.now();
   await store.getContainer(name);
   console.log(`connected: first call took ${Date.now() - t} ms`);
-  await store.putContainer(info, false);
+  await store.putContainer(infoFor(name), false);
+  const fleet = Array.from({ length: Number(env.PROBE_FLEET ?? 30) }, (_, i) => `${name}_${i}`);
   try {
     const start = Date.UTC(2026, 11, 1);
     const rows = (from, n) => Array.from({ length: n }, (_, i) => {
@@ -88,10 +89,27 @@ async function main() {
     const agg = (await c.query('select count(*)').fetch()).next();
     const counted = Number(agg.get(griddb.Type.LONG));
     if (read !== 5020 || counted !== 5020) throw new Error(`expected 5020 readings, read ${read}, counted ${counted}`);
+    // One reading into each of many containers: the platform's real shape. One container at
+    // a time is what it does today; one multiPut for all is what Cloud's guide advises.
+    for (const n of fleet) await store.putContainer(infoFor(n), false);
+    const one = (i) => rows(i, 1);
+    await timed(`${fleet.length} containers, one at a time`, 2, async (i) => {
+      for (const n of fleet) {
+        const f = await store.getContainer(n);
+        f.setAutoCommit(false);
+        await f.multiPut(one(i));
+        await f.commit();
+      }
+    });
+    await timed(`${fleet.length} containers, one multiPut`, 5, (i) => store.multiPut(Object.fromEntries(fleet.map((n) => [n, one(10 + i)]))));
+    for (const n of fleet) {
+      const held = Number((await (await store.getContainer(n)).query('select count(*)').fetch()).next().get(griddb.Type.LONG));
+      if (held !== 7) throw new Error(`${n} holds ${held} readings, expected 7`);
+    }
     console.log('PASS: 5020 readings written, read back and counted');
   } finally {
-    await store.dropContainer(name);
-    console.log(`dropped ${name}`);
+    for (const n of [...fleet, name]) await store.dropContainer(n);
+    console.log(`dropped ${name} and its ${fleet.length} fleet containers`);
   }
 }
 

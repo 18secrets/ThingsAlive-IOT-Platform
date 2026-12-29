@@ -35,7 +35,8 @@ The env file, one per line and without quotes:
     GRIDDB_SSL_MODE=PREFERRED
 
 `GRIDDB_NOTIFICATION_MEMBER=<ip>:10001` in place of the provider runs it against an ordinary
-GridDB. It creates one container, `ta2_probe_<time>`, and drops it.
+GridDB. It creates containers named `ta2_probe_<time>...` and drops them.
+`PROBE_FLEET` (30) is how many it writes to at once.
 
 ## Checked so far (29 Dec 2026)
 
