@@ -358,7 +358,7 @@ export async function topUpDemoPositions(
       return telemetry.insertReadings(m, at.map((ts, i) => ({
         tenantId: opts.tenantId, imei: machine.imei, signal: signal[i], value: value[i], unit: 'deg',
         at: new Date(ts), receivedAt: new Date(ts), source: 'simulated',
-      })));
+      })), { reproducible: true });
     });
   }
   return { positions, ...drawn };

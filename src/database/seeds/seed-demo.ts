@@ -762,7 +762,7 @@ function continued(
  */
 async function writeTopUp(ds: DataSource, readings: NewReading[]): Promise<number> {
   if (!readings.length) return 0;
-  return runTenantSpanning(ds, 'seed:demo top-up telemetry', (m) => telemetry.insertReadings(m, readings));
+  return runTenantSpanning(ds, 'seed:demo top-up telemetry', (m) => telemetry.insertReadings(m, readings, { reproducible: true }));
 }
 
 /** A demo series as readings: simulated, and arriving the moment they are dated. */

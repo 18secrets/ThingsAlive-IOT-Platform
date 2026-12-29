@@ -1257,6 +1257,11 @@ and writes; that is a separate decision, to be taken on measurements from Railwa
   does.** `griddb-copy` carries readings there beforehand and back afterwards. It takes each
   container's write lock, keeps whichever copy of a reading arrived later, skips a month
   whose counts agree, and may be run again at any time, in either direction.
+- **Cloud's allowance counts sensors, not web requests** (measured 29 December): 10,000 per
+  ten minutes, counted per container in blocks on the clock's ten-minute marks, and a block
+  over it has nearly everything in the next refused (`TXN_DENY_REQUEST`). Development used about
+  18,900, over half of it the demo's positions. So what the catalog can answer is not asked
+  of GridDB, and a simulator's new readings are not looked up before they are written.
 - **Limits found by trying:** 10 queries in a request (an eleventh is refused), at least 200
   containers in a write. A request that names one missing container is refused whole, so
   its queries are asked again singly. An answer shorter than its own `total` is an error.

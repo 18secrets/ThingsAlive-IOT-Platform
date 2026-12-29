@@ -122,8 +122,14 @@ export interface TelemetryStore {
   // latest value stands (`upsertMinutes`). A counter: the minute's values add up
   // (`addToMinutes`). The last two keep the stored unit and source and move received_at.
 
-  /** Stores the readings not already held, and returns how many that was. */
-  insertReadings(m: Queryable, rows: NewReading[]): Promise<number>;
+  /**
+   * Stores the readings not already held, and returns how many that was. `reproducible` is
+   * for a simulator, which draws the same value for the same moment every time: a series
+   * whose readings are all newer than the catalog's newest is written without first being
+   * read. Never for a device: after a rolled-back write GridDB can hold a reading the
+   * catalog does not list, and a device's resend must then find it (D65).
+   */
+  insertReadings(m: Queryable, rows: NewReading[], opts?: { reproducible?: boolean }): Promise<number>;
   insertImported(
     m: Queryable, tenantId: string, receivedAt: Date, source: string,
     rows: { imeis: string[]; signals: string[]; values: number[]; units: (string | null)[]; at: string[] },
