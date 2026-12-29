@@ -1,0 +1,44 @@
+diff --git a/src/StoreFactory.cpp b/src/StoreFactory.cpp
+index f698cb7..485fe11 100644
+--- a/src/StoreFactory.cpp
++++ b/src/StoreFactory.cpp
+@@ -88,7 +88,7 @@ Napi::Value StoreFactory::getStore(const Napi::CallbackInfo& info) {
+     }
+ 
+     size_t idx = 0;
+-    GSPropertyEntry properties[8] = {NULL, NULL};
++    GSPropertyEntry properties[10] = {NULL, NULL};
+ 
+     Napi::Object input = info[0].As<Napi::Object>();
+     std::string host;
+@@ -99,6 +99,8 @@ Napi::Value StoreFactory::getStore(const Napi::CallbackInfo& info) {
+     std::string password;
+     std::string notificationMember;
+     std::string notificationProvider;
++    std::string connectionRoute;
++    std::string sslMode;
+ 
+     ADD_MEMBER_OPTIONAL_STRING(properties, idx, "host", input, host)
+     ADD_MEMBER_OPTIONAL_INT32(properties, idx, "port", input, port)
+@@ -112,6 +114,9 @@ Napi::Value StoreFactory::getStore(const Napi::CallbackInfo& info) {
+             notificationMember)
+     ADD_MEMBER_OPTIONAL_STRING(properties, idx, "notificationProvider",
+             input, notificationProvider)
++    ADD_MEMBER_OPTIONAL_STRING(properties, idx, "connectionRoute", input,
++            connectionRoute)
++    ADD_MEMBER_OPTIONAL_STRING(properties, idx, "sslMode", input, sslMode)
+     if (checkMulticast(host.c_str())) {
+         properties[0].name = "notificationAddress";
+         if (!port.empty()) {
+@@ -123,6 +128,11 @@ Napi::Value StoreFactory::getStore(const Napi::CallbackInfo& info) {
+ 
+     GSResult ret = gsGetGridStore(factory, properties, idx, &store);
+     ENSURE_SUCCESS(gsGetGridStore, ret, factory)
++    // ENSURE_SUCCESS throws into JavaScript but does not return. Going on to build a
++    // Store with that exception pending aborts the whole Node process.
++    if (!GS_SUCCEEDED(ret)) {
++        return env.Null();
++    }
+ 
+     // Create new Store object
+     Napi::EscapableHandleScope scope(env);
