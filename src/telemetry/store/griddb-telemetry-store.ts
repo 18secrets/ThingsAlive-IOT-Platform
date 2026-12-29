@@ -41,6 +41,17 @@ export class GriddbTelemetryStore implements TelemetryStore {
     private readonly writer: TelemetryWriteStore,
   ) {}
 
+  /**
+   * `ask` for each item, answers in the items' order. Together when the backend says that
+   * helps (`SeriesBackend.concurrent`), one after another when it does not.
+   */
+  private async each<I, O>(items: I[], ask: (item: I) => Promise<O>): Promise<O[]> {
+    if (this.gd.concurrent) return Promise.all(items.map(ask));
+    const out: O[] = [];
+    for (const item of items) out.push(await ask(item));
+    return out;
+  }
+
   // ------------------------------------------------- KPI windows (task QCE2)
 
   async read(
@@ -99,11 +110,11 @@ export class GriddbTelemetryStore implements TelemetryStore {
     const catalog = await this.months(
       m, tenantId, [...new Set(segments.map((s) => s.imei))], [...new Set(segments.map((s) => s.signal))], floor, at,
     );
-    for (const s of segments) {
+    await this.each(segments, async (s) => {
       const lo = maxDate(s.from, floor);
       // `< seg_to`: readings are millisecond-precise, so the last instant inside is seg_to - 1 ms.
       const hi = s.to && s.to.getTime() - 1 < at.getTime() ? new Date(s.to.getTime() - 1) : at;
-      if (hi < lo) continue;
+      if (hi < lo) return;
       const months = catalog
         .filter((mo) => mo.imei === s.imei && mo.signal === s.signal
           && new Date(mo.last_at) >= lo && new Date(mo.first_at) <= hi)
@@ -116,7 +127,7 @@ export class GriddbTelemetryStore implements TelemetryStore {
           break;
         }
       }
-    }
+    });
     return result;
   }
 
@@ -141,12 +152,13 @@ export class GriddbTelemetryStore implements TelemetryStore {
   async latestPerDeviceSignal<T>(m: Queryable, tenantId: string, imeis: string[], since: Date): Promise<T[]> {
     if (!imeis.length) return [];
     const out: { imei: string; signal: string; unit: string | null; value: number; at: Date }[] = [];
-    for (const list of bySeries(await this.catalog(m, { tenants: [tenantId], imeis, from: after(since) })).values()) {
+    const series = [...bySeries(await this.catalog(m, { tenants: [tenantId], imeis, from: after(since) })).values()];
+    await this.each(series, async (list) => {
       // The catalog's newest last_at is the series' newest reading: read for that instant.
       const newest = list.reduce((a, mo) => (mo.last_at > a.last_at ? mo : a));
       const row = (await this.newestIn([newest], newest.last_at, newest.last_at)) ?? (await this.newestIn(list, after(since), newest.last_at));
       if (row && row.at > since) out.push({ imei: newest.imei, signal: newest.signal, unit: row.unit, value: row.value, at: row.at });
-    }
+    });
     return out.sort(byImeiSignal) as T[];
   }
 
@@ -155,27 +167,27 @@ export class GriddbTelemetryStore implements TelemetryStore {
     const lo = after(since);
     const out: { imei: string; signal: string; value: number; at: Date }[] = [];
     const months = await this.catalog(m, { tenants: [tenantId], imeis, signals: ['latitude', 'longitude'], from: lo, to: until });
-    for (const list of bySeries(months).values()) {
+    await this.each([...bySeries(months).values()], async (list) => {
       const row = await this.newestIn(list, lo, until);
       if (row) out.push({ imei: list[0].imei, signal: list[0].signal, value: row.value, at: row.at });
-    }
+    });
     return out.sort(byImeiSignal) as T[];
   }
 
   async latestValuePerSignal<T>(m: Queryable, tenantId: string, imeis: string[], signals: string[]): Promise<T[]> {
     if (!imeis.length || !signals.length) return [];
     const months = await this.catalog(m, { tenants: [tenantId], imeis, signals });
-    const out: { signal: string; value: number; source_timestamp: Date; source: string }[] = [];
-    for (const signal of [...new Set(months.map((mo) => mo.signal))].sort()) {
+    const found = await this.each([...new Set(months.map((mo) => mo.signal))].sort(), async (signal) => {
       // The catalog's last_at is the newest reading's own time, so the month holding it is
       // read for that instant alone; the rest are there if the catalog ran ahead of GridDB.
       const candidates = months.filter((mo) => mo.signal === signal).sort((a, b) => b.last_at.getTime() - a.last_at.getTime());
       for (const mo of candidates) {
         const row = await this.gd.newest(key(mo.tenant_id, mo), mo.month, mo.first_at, mo.last_at);
-        if (row) { out.push({ signal, value: row.value, source_timestamp: row.at, source: row.source }); break; }
+        if (row) return { signal, value: row.value, source_timestamp: row.at, source: row.source };
       }
-    }
-    return out as T[];
+      return null;
+    });
+    return found.filter((r) => r !== null) as T[];
   }
 
   async latestPerBoundRole<T>(m: Queryable, tenantId: string, machines: MachineRef[], at: Date, roles: string[]): Promise<T[]> {
@@ -193,10 +205,14 @@ export class GriddbTelemetryStore implements TelemetryStore {
       tenants: [tenantId], imeis: unique(bindings.map((b) => b.imei)), signals: unique(bindings.map((b) => b.signal_key)), to: at,
     });
     const best = new Map<string, { source_system: string; external_id: string; role: string; value: number; source_timestamp: Date }>();
-    for (const b of bindings) {
+    const newest = await this.each(bindings, async (b) => {
       const hi = before(b.valid_to, at);
-      if (hi < b.valid_from) continue;
-      const row = await this.newestIn(months.filter((mo) => mo.imei === b.imei && mo.signal === b.signal_key), b.valid_from, hi);
+      return hi < b.valid_from ? null
+        : this.newestIn(months.filter((mo) => mo.imei === b.imei && mo.signal === b.signal_key), b.valid_from, hi);
+    });
+    // Decided in the bindings' order, not the answers', so a tie goes the same way each time.
+    for (const [i, b] of bindings.entries()) {
+      const row = newest[i];
       const k = JSON.stringify([b.source_system, b.external_id, b.role]);
       const held = best.get(k);
       if (row && (!held || row.at > held.source_timestamp)) {
@@ -217,13 +233,15 @@ export class GriddbTelemetryStore implements TelemetryStore {
     if (!bindings.length) return [];
     const months = await this.catalog(m, { tenants: [tenantId], imeis: unique(bindings.map((b) => b.imei)), signals: [signal] });
     const best = new Map<string, { external_id: string; value: number; source_timestamp: Date }>();
-    for (const b of bindings) {
+    const rows = await this.each(bindings, async (b) => {
       const list = months.filter((mo) => mo.imei === b.imei);
-      if (!list.length) continue;
+      if (!list.length) return null;
       const newest = new Date(Math.max(...list.map((mo) => mo.last_at.getTime())));
       const hi = before(b.valid_to, newest);
-      if (hi < b.valid_from) continue;
-      const row = await this.newestIn(list, b.valid_from, hi);
+      return hi < b.valid_from ? null : this.newestIn(list, b.valid_from, hi);
+    });
+    for (const [i, b] of bindings.entries()) {
+      const row = rows[i];
       const held = best.get(b.external_id);
       if (row && (!held || row.at > held.source_timestamp)) {
         best.set(b.external_id, { external_id: b.external_id, value: row.value, source_timestamp: row.at });
@@ -317,12 +335,9 @@ export class GriddbTelemetryStore implements TelemetryStore {
     // container's readings are older than anything already held.
     const out: TaggedRow[] = [];
     for (const month of unique(months.map((mo) => mo.month.getTime())).sort((a, b) => b - a)) {
-      for (const mo of months.filter((x) => x.month.getTime() === month)) {
-        for (const r of await this.gd.window(key(tenantId, mo), mo.month, since, mo.last_at)) {
-          const row = { ...r, imei: mo.imei, signal: mo.signal };
-          if (covered(bindings, row)) out.push(row);
-        }
-      }
+      const read = await this.each(months.filter((x) => x.month.getTime() === month), async (mo) =>
+        (await this.gd.window(key(tenantId, mo), mo.month, since, mo.last_at)).map((r) => ({ ...r, imei: mo.imei, signal: mo.signal })));
+      for (const rows of read) for (const row of rows) if (covered(bindings, row)) out.push(row);
       if (out.length >= cap) break;
     }
     return byTime(out).reverse().slice(0, cap)
@@ -337,7 +352,7 @@ export class GriddbTelemetryStore implements TelemetryStore {
     if (bindings.length) {
       // A month whose newest arrival is at or before `since` cannot hold a late one.
       const months = await this.catalog(m, { tenants: [tenantId], imeis: unique(bindings.map((b) => b.imei)), arrivedAfter: since });
-      for (const mo of months) {
+      await this.each(months, async (mo) => {
         const k = key(tenantId, mo);
         const rows = this.gd.arrivals
           ? await this.gd.arrivals(k, mo.month, since, upTo)
@@ -348,7 +363,7 @@ export class GriddbTelemetryStore implements TelemetryStore {
           if (!earliest || r.at < earliest) earliest = r.at;
           if (!seenThrough || r.receivedAt > seenThrough) seenThrough = r.receivedAt;
         }
-      }
+      });
     }
     // An aggregate without GROUP BY: one row, nulls and a zero when nothing arrived.
     return [{ earliest, seen_through: seenThrough, count }] as T[];
@@ -436,8 +451,8 @@ export class GriddbTelemetryStore implements TelemetryStore {
       return months.length ? new Date(most(months.map((mo) => mo.last_at.getTime()))) : null;
     }
     let newest: Date | null = null;
-    for (const list of bySeries(months).values()) {
-      const row = await this.newestIn(list, new Date(0), opts.notAfter);
+    const { notAfter } = opts;
+    for (const row of await this.each([...bySeries(months).values()], (list) => this.newestIn(list, new Date(0), notAfter))) {
       if (row && (!newest || row.at > newest)) newest = row.at;
     }
     return newest;
@@ -546,14 +561,18 @@ export class GriddbTelemetryStore implements TelemetryStore {
     let inserted = 0;
     const out: MirrorReading[] = [];
     try {
-      for (const name of names) {
+      const stored = await this.each(names, (name) => {
         const list = byContainer.get(name)!;
         const first = list[0];
         const month = new Date(Date.UTC(first.at.getUTCFullYear(), first.at.getUTCMonth(), 1));
         const lo = new Date(least(list.map((r) => r.at.getTime())));
         const hi = new Date(most(list.map((r) => r.at.getTime())));
+        return this.gd.window(key(first.tenantId, first), month, lo, hi);
+      });
+      for (const [i, name] of names.entries()) {
+        const list = byContainer.get(name)!;
         const held = new Map<number, { value: number; unit: string | null; source: string }>();
-        for (const r of await this.gd.window(key(first.tenantId, first), month, lo, hi)) held.set(r.at.getTime(), r);
+        for (const r of stored[i]) held.set(r.at.getTime(), r);
         const next = new Map<number, MirrorReading>();
         for (const r of list) {
           const t = r.at.getTime();
@@ -610,9 +629,10 @@ export class GriddbTelemetryStore implements TelemetryStore {
   private async rowsIn(m: Queryable, tenantId: string, months: SeriesMonth[], from: Date, to: Date): Promise<TaggedRow[]> {
     void m;
     const out: TaggedRow[] = [];
-    for (const mo of months) {
-      for (const r of await this.gd.window(key(tenantId, mo), mo.month, from, to)) out.push({ ...r, imei: mo.imei, signal: mo.signal });
-    }
+    const windows = await this.each(months, (mo) => this.gd.window(key(tenantId, mo), mo.month, from, to));
+    windows.forEach((rows, i) => {
+      for (const r of rows) out.push({ ...r, imei: months[i].imei, signal: months[i].signal });
+    });
     return out;
   }
 
@@ -679,13 +699,13 @@ export class GriddbTelemetryStore implements TelemetryStore {
     // under D67 each catalog read is its own short transaction, so it cost four.
     const floor = new Date(Math.min(...live.map((s) => maxDate(s.from, from).getTime())));
     const catalog = await this.months(m, tenantId, unique(live.map((s) => s.imei)), unique(live.map((s) => s.signal)), floor, to);
-    for (const s of live) {
+    const bySegment = await this.each(live, async (s) => {
       const lo = maxDate(s.from, from);
       const months = catalog.filter((mo) => mo.imei === s.imei && mo.signal === s.signal
         && new Date(mo.last_at) >= lo && new Date(mo.first_at) <= to);
-      const rows = await this.rowsIn(m, tenantId, months, lo, to);
-      for (const r of rows) if (!s.to || r.at < s.to) out.push(r);
-    }
+      return (await this.rowsIn(m, tenantId, months, lo, to)).filter((r) => !s.to || r.at < s.to);
+    });
+    for (const rows of bySegment) for (const r of rows) out.push(r);
     return out;
   }
 }

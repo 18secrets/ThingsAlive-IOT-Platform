@@ -8,7 +8,8 @@ import { GriddbHealthService } from './griddb-health.service';
 import { GriddbTimingController } from './griddb-timing.controller';
 import { GriddbTimingService } from './griddb-timing.service';
 import { GriddbTrimScheduler } from './griddb-trim.scheduler';
-import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from './griddb-store';
+import { GRIDDB_WRITE_STORE } from './griddb-store';
+import { gridDbStoreFromEnv } from './griddb-webapi-store';
 
 /**
  * Wiring only (D65). The store is null without GRIDDB_* configuration, and constructing
@@ -20,10 +21,7 @@ import { GRIDDB_WRITE_STORE, GridDbTelemetryStore, gridDbConfigFromEnv } from '.
   providers: [
     {
       provide: GRIDDB_WRITE_STORE,
-      useFactory: () => {
-        const cfg = gridDbConfigFromEnv();
-        return cfg ? new GridDbTelemetryStore(cfg) : null;
-      },
+      useFactory: () => gridDbStoreFromEnv(),
     },
     // The archive bucket, for D14's expiry of GridDB months.
     { provide: ARCHIVE_STORAGE, useFactory: () => archiveStorageFrom(process.env) },

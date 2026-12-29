@@ -1231,6 +1231,45 @@ machine's page should link to the manual itself.
   `WHEN_REQUIRED`; the SDK's newer default signs a CRC into presigned PUT and GET URLs that
   S3-compatible stores refuse.
 
+## D69 — GridDB Cloud is reached over its Web API, not the native client
+
+Asked for by Tapas, 29 December 2026, for the six months of GridDB Cloud the startup program
+gives. **Built and switched off.** Nothing here moves a reading or changes where Dev reads
+and writes; that is a separate decision, to be taken on measurements from Railway.
+
+- **Why not the native client** (`feature/griddb-cloud-probe`, measured from India against
+  the Singapore instance): `griddb-node-api` reaches Cloud only as a patched build with the
+  Enterprise C library. It wrote one reading to each of 30 containers in 7 to 10 seconds
+  whichever way it was asked, because it makes at least a round trip per container. And it
+  has no async worker: Node stands still for every call. The Web API wrote the same 30 in
+  0.3 s with Node free.
+- **One switch:** `GRIDDB_CLIENT=webapi`, with Cloud's own `GRIDDB_CLOUD_URL`,
+  `_CLUSTER_NAME`, `_DATABASE`, `_USERNAME` and `_PASSWORD`. D65's variables stay as they
+  are, so going back is the one switch again. Unset means native. Asked for
+  and half configured, telemetry refuses and says so; it never falls back to the other
+  store, which would split the readings between two.
+- **Same containers, names, locks and write rules.** Only `GridDbWebApiStore` is new.
+  The read store now asks for its series together when the backend says that helps
+  (`SeriesBackend.concurrent`); the native client does not say so and is asked in turn,
+  as before.
+- **Tapas, 29 December: the existing Development setup goes through Cloud for a client
+  demonstration, every account, with no second set of services; it ends when the free offer
+  does.** `griddb-copy` carries readings there beforehand and back afterwards. It takes each
+  container's write lock, keeps whichever copy of a reading arrived later, skips a month
+  whose counts agree, and may be run again at any time, in either direction.
+- **Limits found by trying:** 10 queries in a request (an eleventh is refused), at least 200
+  containers in a write. A request that names one missing container is refused whole, so
+  its queries are asked again singly. An answer shorter than its own `total` is an error.
+- **Trim is cheaper here:** a thousand rows leave in one request, not one call each (D66).
+- **Measured through this client, from India:** one reading to each of 40 series 0.36 s; the
+  newest of 40 series 0.2 s; one series for a day 0.16 s, for 7 days 0.9 s; 40 series for an
+  hour 0.27 s, **for a day 4.4 s**. Railway US East is about 220 ms a round trip from
+  Singapore against 80 to 90 here, so expect slower.
+- **Not known yet, and needed before a cutover:** how the plan counts requests against its
+  10,000 per 10 minutes (one per HTTP request, or one per container in it), whether the
+  instance can move nearer to Railway, and times from Railway itself. Cloud admits only
+  listed addresses, so Railway needs static outbound IPs first.
+
 ## Open, and blocking something
 
 - **`LEGACY_DB_*` credentials** — nothing is scored without them; the largest open item.
