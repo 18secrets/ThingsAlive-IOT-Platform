@@ -1,4 +1,5 @@
-import { ExpiryStore, GridDbTelemetryStore, gridDbConfigFromEnv, SeriesBackend, TelemetryWriteStore } from '../griddb/griddb-store';
+import { ExpiryStore, SeriesBackend, TelemetryWriteStore } from '../griddb/griddb-store';
+import { gridDbStoreFromEnv, wantsWebApi } from '../griddb/griddb-webapi-store';
 import { GriddbTelemetryStore } from './griddb-telemetry-store';
 import { TelemetryStore } from './telemetry-store';
 
@@ -33,19 +34,18 @@ export function setTelemetryStoreForTests(backend: TelemetryBackend | null): Tel
 }
 
 function build(env: NodeJS.ProcessEnv): TelemetryStore {
-  const cfg = gridDbConfigFromEnv(env);
-  if (!cfg) return unconfigured();
-  const gd = new GridDbTelemetryStore(cfg);
+  const gd = gridDbStoreFromEnv(env);
+  if (!gd) return unconfigured(wantsWebApi(env) ? 'CLOUD_URL/CLOUD_CLUSTER_NAME/CLOUD_DATABASE/CLOUD_USERNAME/CLOUD_PASSWORD' : 'HOST/CLUSTER_NAME/USERNAME/PASSWORD');
   return new GriddbTelemetryStore(gd, gd);
 }
 
 /** Every method refuses, naming what is missing, rather than answering "no readings". */
-function unconfigured(): TelemetryStore {
+function unconfigured(variables: string): TelemetryStore {
   return new Proxy({} as TelemetryStore, {
     get: (_, prop) => {
       if (typeof prop !== 'string' || prop === 'then') return undefined;
       return () => Promise.reject(new Error(
-        `Raw telemetry lives in GridDB, and GRIDDB_HOST/CLUSTER_NAME/USERNAME/PASSWORD are not all set (${prop}).`));
+        `Raw telemetry lives in GridDB, and GRIDDB_${variables} are not all set (${prop}).`));
     },
   });
 }

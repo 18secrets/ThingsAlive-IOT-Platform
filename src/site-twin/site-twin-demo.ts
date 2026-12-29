@@ -154,12 +154,15 @@ export async function onboardTwinDemoMachines(ds: DataSource, tenantId: string, 
                AND b.status = 'active' AND b.is_primary)`,
         [tenantId, m.source_system, m.external_id, r.measurement_role, imei, r.canonical_unit, now, DEMO_USER],
       );
-      // In the account's own session, not on the bare pool: with readings in GridDB the
-      // write takes container locks that last only as long as its transaction, and the
-      // catalog accepts a series only from a session that is that account's (D65).
-      await withTenantId(ds, tenantId, (q) =>
-        store.insertTwinReading(q, tenantId, imei, r.measurement_role, workingValue(r.measurement_role, minute, i), r.canonical_unit, now));
     }
+    // In the account's own session, not on the bare pool: with readings in GridDB the
+    // write takes container locks that last only as long as its transaction, and the
+    // catalog accepts a series only from a session that is that account's (D65). Every
+    // role in one write, because each write is several trips to GridDB (D69).
+    await withTenantId(ds, tenantId, (q) => store.insertReadings(q, roles.map((r) => ({
+      tenantId, imei, signal: r.measurement_role, value: workingValue(r.measurement_role, minute, i), unit: r.canonical_unit,
+      at: now, receivedAt: now, source: 'live',
+    }))));
   }
 }
 

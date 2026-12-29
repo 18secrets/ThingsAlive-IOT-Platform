@@ -701,7 +701,7 @@ export async function topUpDemo(
     for (let t = new Date(last).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
 
 
-    let count = 0;
+    const readings: NewReading[] = [];
     for (const [index, s] of DEMO_SIGNALS.entries()) {
       // Seeded by tick as well as machine and signal: a top-up is drawn the same
       // whichever run writes it, and no two top-ups repeat each other's noise.
@@ -712,15 +712,15 @@ export async function topUpDemo(
         const noise = prng(Number(machine.externalId.slice(-2)) * 101 + index + Math.floor(t / STEP_MS) * 7919);
         return demoValue(machine, s.signal, t, nowMs, noise);
       });
-      count += await runTenantSpanning(ds, 'seed:demo top-up telemetry', (m) => telemetry.insertReadings(
-        m, simulated(imei, s.signal, s.unit, times, values)));
+      readings.push(...simulated(imei, s.signal, s.unit, times, values));
     }
 
+    const newest = await newestOf(ds, imei);
     for (const [index, s] of DEMO_CONTINUED_SIGNALS.entries()) {
-      count += await continueSignal(ds, machine, imei, s.signal, nowMs,
-        Number(machine.externalId.slice(-2)) * 101 + DEMO_SIGNALS.length + index);
+      readings.push(...continued(machine, imei, s.signal, newest.get(s.signal), nowMs,
+        Number(machine.externalId.slice(-2)) * 101 + DEMO_SIGNALS.length + index));
     }
-    written[machine.externalId] = count;
+    written[machine.externalId] = await writeTopUp(ds, readings);
 
     if (machine.state === 'new') {
       trimmed += await runTenantSpanning(ds, 'seed:demo top-up trim', (m) => telemetry.trimBefore(
@@ -731,31 +731,38 @@ export async function topUpDemo(
   return { written, trimmed };
 }
 
+/** The newest reading of every signal on one logger: its time and its unit. */
+async function newestOf(ds: DataSource, imei: string): Promise<Map<string, { at: Date; unit: string }>> {
+  // Every signal in one question. The catalog names each one's newest instant, so this
+  // reads one reading per signal however long the logger's history is.
+  const rows: { signal: string; at: Date; unit: string }[] = await runTenantSpanning(
+    ds, 'seed:demo top-up last continued readings', (m) => telemetry.latestPerDeviceSignal(m, DEMO_TENANT, [imei], new Date(0)));
+  return new Map(rows.map((r) => [r.signal, r]));
+}
+
 /**
  * One signal on one logger, carried on from that signal's own last reading to now, in
  * that reading's unit. From its own last reading, not the machine's: the gap since
  * another source stopped is filled, and a logger that never reported it gets none.
  */
-async function continueSignal(
-  ds: DataSource, machine: DemoMachine, imei: string, signal: string, nowMs: number, seed: number,
-): Promise<number> {
-  // Its time first, then its unit from the readings at that one instant: asking for the
-  // newest of every signal since ever would read the device's whole history.
-  const found = await runTenantSpanning(ds, 'seed:demo top-up last continued reading', async (m) => {
-    const at = await telemetry.newestReadingAt(m, DEMO_TENANT, imei, { signals: [signal] });
-    if (!at) return null;
-    const rows: { signal: string; at: Date; unit: string }[] =
-      await telemetry.latestPerDeviceSignal(m, DEMO_TENANT, [imei], new Date(at.getTime() - 1));
-    return rows.find((r) => r.signal === signal) ?? null;
-  });
-  if (!found) return 0;
-  const last = { since: found.at, unit: found.unit };
+function continued(
+  machine: DemoMachine, imei: string, signal: string, last: { at: Date; unit: string } | undefined, nowMs: number, seed: number,
+): NewReading[] {
+  if (!last) return [];
   const times: number[] = [];
-  for (let t = new Date(last.since).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
-  if (!times.length) return 0;
+  for (let t = new Date(last.at).getTime() + STEP_MS; t <= nowMs; t += STEP_MS) times.push(t);
   const values = times.map((t) => demoValue(machine, signal, t, nowMs, prng(seed + Math.floor(t / STEP_MS) * 7919)));
-  return runTenantSpanning(ds, 'seed:demo top-up continued telemetry', (m) => telemetry.insertReadings(
-    m, simulated(imei, signal, last.unit, times, values)));
+  return simulated(imei, signal, last.unit, times, values);
+}
+
+/**
+ * One machine's readings, all signals in one write. A write is several round trips however
+ * many series it carries, and with GridDB Cloud (D69) each trip leaves the region: signal
+ * by signal, a round of the fleet took minutes and the machines read minutes behind.
+ */
+async function writeTopUp(ds: DataSource, readings: NewReading[]): Promise<number> {
+  if (!readings.length) return 0;
+  return runTenantSpanning(ds, 'seed:demo top-up telemetry', (m) => telemetry.insertReadings(m, readings));
 }
 
 /** A demo series as readings: simulated, and arriving the moment they are dated. */
@@ -797,7 +804,8 @@ async function topUpFleet(ds: DataSource, nowMs: number): Promise<Record<string,
       [DEMO_TENANT, DEMO_SOURCE],
     ),
   )).map((r: { external_id: string; norm: string }) => [r.external_id, Number(r.norm)]));
-  const written: Record<string, number> = {};
+  const newest = new Map<string, Map<string, { at: Date; unit: string }>>();
+  const byMachine = new Map<string, NewReading[]>();
   for (const b of bindings) {
     const machine: DemoMachine = {
       externalId: b.external_id, name: b.external_id, state: 'healthy', historyDays: 0, endDaysAgo: 0, unbound: [], expect: '',
@@ -805,8 +813,14 @@ async function topUpFleet(ds: DataSource, nowMs: number): Promise<Record<string,
     };
     // Seeded by logger, so two fleet machines never share a series, nor one share the demo's.
     const seed = Number(b.imei.slice(-6)) * 13 + modelled.indexOf(b.signal_key);
-    written[b.external_id] = (written[b.external_id] ?? 0) + await continueSignal(ds, machine, b.imei, b.signal_key, nowMs, seed);
+    const last = newest.get(b.imei) ?? await newestOf(ds, b.imei);
+    newest.set(b.imei, last);
+    const readings = byMachine.get(b.external_id) ?? [];
+    readings.push(...continued(machine, b.imei, b.signal_key, last.get(b.signal_key), nowMs, seed));
+    byMachine.set(b.external_id, readings);
   }
+  const written: Record<string, number> = {};
+  for (const [externalId, readings] of byMachine) written[externalId] = await writeTopUp(ds, readings);
   return written;
 }
 
@@ -969,11 +983,20 @@ async function main() {
       let lastReadings = Date.now();
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, GPS_STEP_MS));
-        if (Date.now() - lastReadings >= STEP_MS) {
-          await once();
-          lastReadings = Date.now();
+        // One refused call must not end the stream: GridDB may be across the internet (D69),
+        // and Railway restarts a crashed service only so many times. Nothing is lost by
+        // waiting a minute, because a top-up carries on from the last reading stored. The
+        // first round, before this loop, still fails loudly: that is a wrong setting.
+        try {
+          if (Date.now() - lastReadings >= STEP_MS) {
+            await once();
+            lastReadings = Date.now();
+          }
+          await positions();
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('demo readings skipped, trying again in a minute:', (err as Error)?.message ?? err);
         }
-        await positions();
         await twins();
       }
     }

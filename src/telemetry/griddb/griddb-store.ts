@@ -152,6 +152,12 @@ export interface SeriesKey {
  * or probed. The tests give the read store an in-memory one; production, this file.
  */
 export interface SeriesBackend {
+  /**
+   * True when reads started together are answered together, so the read store should not
+   * wait for one series before asking for the next. The native client leaves it unset: it
+   * answers one call at a time, and each would spend its timeout queuing behind the rest.
+   */
+  readonly concurrent?: boolean;
   /** Rows with `from <= at <= to` in that month's container, oldest first. */
   window(key: SeriesKey, month: Date, from: Date, to: Date): Promise<SeriesRow[]>;
   /** The newest row with `notBefore <= at <= notAfter` in that month's container, or null. */
