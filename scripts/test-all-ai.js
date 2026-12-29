@@ -1,7 +1,9 @@
 const jwt = require("jsonwebtoken");
 
 const API_BASE = "https://api-development-154e.up.railway.app/api/v1";
-const SECRET = "paste-a-long-random-secret";
+// Never a literal: whoever holds this secret can sign in as anybody.
+const SECRET = process.env.AUTH_JWT_SECRET;
+if (!SECRET) throw new Error("Set AUTH_JWT_SECRET to the secret of the API being tested.");
 const ISSUER = "things-alive-platform";
 
 const token = jwt.sign(
