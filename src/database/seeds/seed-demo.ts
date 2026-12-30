@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 
 import { DataSource, EntityManager } from 'typeorm';
-import { topUpDemoPositions } from './demo-geofence';
+import { GPS_STEP_MS, positionsDue, topUpDemoPositions } from './demo-geofence';
 import { AlertService } from '../../alert/services/alert.service';
 import { EquipmentServiceRecord } from '../../service/entities/equipment-service-record.entity';
 import { RequestScope } from '../../auth/types/request-scope';
@@ -938,8 +938,8 @@ export async function resetDemo(ds: DataSource, env = process.env): Promise<Reco
 
 // ============================================================================ CLI
 
-/** How often the demo's simulated GPS moves: a fix a minute, as a logger reporting position would. */
-const GPS_STEP_MS = 60_000;
+/** How often the stream wakes: the site twins move every minute, and a refused round is tried again. */
+const TICK_MS = 60_000;
 
 async function main() {
   requireEnabled();
@@ -954,9 +954,9 @@ async function main() {
         console.log(`${new Date().toISOString()} topped up, readings per machine: ${JSON.stringify(written)}; trimmed ${trimmed}.`);
       };
       // Simulated GPS and the fences it is judged against (QGEO2 fleet map), after the
-      // readings that say which machines are online. Every minute, not with the readings:
-      // a tipper drives a site loop in twelve minutes, so positions at the readings'
-      // ten-minute cadence showed it jumping, not driving.
+      // readings that say which machines are online. More often than the readings: a
+      // tipper drives a site loop in twelve minutes, and ten minutes apart it hardly
+      // showed as driving. Not every minute, for GridDB Cloud's allowance (GPS_STEP_MS).
       const positions = async () => {
         const gps = await topUpDemoPositions(ds, { tenantId: DEMO_TENANT, stepMs: GPS_STEP_MS });
         // eslint-disable-next-line no-console
@@ -977,12 +977,13 @@ async function main() {
         }
       };
       await once();
+      let lastPositions = Date.now();
       await positions();
       await twins();
       if (!process.argv.includes('--follow')) return;
       let lastReadings = Date.now();
       for (;;) {
-        await new Promise((resolve) => setTimeout(resolve, GPS_STEP_MS));
+        await new Promise((resolve) => setTimeout(resolve, TICK_MS));
         // One refused call must not end the stream: GridDB may be across the internet (D69),
         // and Railway restarts a crashed service only so many times. Nothing is lost by
         // waiting a minute, because a top-up carries on from the last reading stored. The
@@ -992,7 +993,12 @@ async function main() {
             await once();
             lastReadings = Date.now();
           }
-          await positions();
+          // The round's start, and only once it has finished: a refused one stays due.
+          const startedAt = Date.now();
+          if (positionsDue(lastPositions, startedAt)) {
+            await positions();
+            lastPositions = startedAt;
+          }
         } catch (err) {
           // eslint-disable-next-line no-console
           console.warn('demo readings skipped, trying again in a minute:', (err as Error)?.message ?? err);

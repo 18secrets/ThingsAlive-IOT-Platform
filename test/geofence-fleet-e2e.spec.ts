@@ -196,6 +196,22 @@ describeDb('QGEO2: fleet map, end to end', () => {
     expect(Object.values(later.positions)).toEqual([2, 2, 2]);
   });
 
+  it('positions left off the mark by a shorter cadence are carried on at the new one\'s marks (D69)', async () => {
+    const at = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+    const five = (now: Date) => topUpDemoPositions(ds, { tenantId: 'acme', stepMs: 5 * 60_000, now });
+    // The minute cadence, stopped three minutes past the mark.
+    for (const minutes of [0, 3]) await topUpDemoPositions(ds, { tenantId: 'acme', stepMs: 60_000, now: at(minutes) });
+
+    expect(Object.values((await five(at(4))).positions)).toEqual([0, 0, 0]);
+    expect(Object.values((await five(at(5))).positions)).toEqual([2, 2, 2]);
+    // Two marks passed unwritten: both are filled in, and nothing between them.
+    expect(Object.values((await five(at(16))).positions)).toEqual([4, 4, 4]);
+    const written = memoryGridDb().all('acme')
+      .filter((x) => x.imei === imeiOf(ON_SITE) && x.signal === 'latitude')
+      .map((x) => (new Date(x.at).getTime() - NOW.getTime()) / 60_000).sort((a, b) => a - b);
+    expect(written).toEqual([0, 1, 2, 3, 5, 10, 15]);
+  });
+
   it('never replaces a boundary somebody drew', async () => {
     const drawn = { type: 'Polygon', coordinates: [[[1, 1], [2, 1], [2, 2], [1, 2], [1, 1]]] };
     await owner.query(`UPDATE plant SET boundary = $1::jsonb WHERE id = $2`, [JSON.stringify(drawn), siteId]);

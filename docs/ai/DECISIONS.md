@@ -1266,6 +1266,11 @@ and writes; that is a separate decision, to be taken on measurements from Railwa
   stays switched off. Development used about 18,900 container operations, over half of it the
   demo's positions. So what the catalog can answer is not asked
   of GridDB, and a simulator's new readings are not looked up before they are written.
+- **The demo's positions are written every five minutes, not every minute** (Tapas,
+  30 December). They were the largest use left, about 1,700 of some 4,230 container
+  operations in ten minutes, and this should take about 1,350 off; not yet measured. The
+  cost is a map whose demo machines move in larger steps. A position is still well inside
+  the fleet map's 15 minutes for "live".
 - **Limits found by trying:** 10 queries in a request (an eleventh is refused), at least 200
   containers in a write. A request that names one missing container is refused whole, so
   its queries are asked again singly. An answer shorter than its own `total` is an error.

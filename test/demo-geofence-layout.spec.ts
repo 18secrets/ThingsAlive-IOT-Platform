@@ -1,7 +1,9 @@
 import { DataSource } from 'typeorm';
 import {
-  demoMovement, demoNoGoZone, demoPosition, demoSiteBoundary, demoSiteCentre, ensureDemoGeofences, legacyDemoBoundary,
+  demoMovement, demoNoGoZone, demoPosition, demoSiteBoundary, demoSiteCentre, ensureDemoGeofences, GPS_STEP_MS,
+  legacyDemoBoundary, positionsDue,
 } from '../src/database/seeds/demo-geofence';
+import { LIVE_POSITION_SECONDS } from '../src/geofence/fleet-status.service';
 import { haversineM, insideZone, LngLat } from '../src/geofence/geometry';
 import { createTestDataSource, describeDb } from './db';
 
@@ -53,6 +55,32 @@ describe('QGEO2: demo sites on real ground', () => {
     const centre = demoSiteCentre('PUNE-01');
     const nearest = Math.min(...corridor.map((p) => haversineM(centre, p)));
     expect(nearest).toBeLessThan(450); // and a few hundred metres wide
+  });
+});
+
+describe('D69: how often the demo writes a position', () => {
+  const MINUTE = 60_000;
+
+  it('a stream waking every minute, a little late each time, writes on twelve of an hour\'s wakes', () => {
+    const start = istAt(9);
+    let last = start;
+    let rounds = 0;
+    for (let i = 1; i <= 60; i += 1) {
+      const now = start + i * (MINUTE + 400);
+      if (positionsDue(last, now)) { rounds += 1; last = now; }
+    }
+    expect(rounds).toBe(12);
+  });
+
+  it('a refused round stays due at the next wake, and a finished one does not', () => {
+    const finished = istAt(9, 4);
+    expect(positionsDue(finished, istAt(9, 5))).toBe(true);
+    expect(positionsDue(finished, istAt(9, 6))).toBe(true); // 9:05 was refused, so 9:04 is still the last
+    expect(positionsDue(istAt(9, 5), istAt(9, 6))).toBe(false);
+  });
+
+  it('one missed round does not turn the fleet map stale', () => {
+    expect(2 * GPS_STEP_MS + MINUTE).toBeLessThan(LIVE_POSITION_SECONDS * 1000);
   });
 });
 

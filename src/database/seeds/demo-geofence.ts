@@ -291,6 +291,23 @@ export async function ensureDemoGeofences(
   return { boundaries, zones };
 }
 
+/**
+ * How often the demo's simulated GPS writes a position. It was every minute, which looks
+ * better on the map and was the demo's largest use of GridDB Cloud's allowance (D69): two
+ * series for each of 84 machines. Five minutes is a fifth of that, and still three fixes
+ * inside the fifteen minutes after which the fleet map calls a position stale.
+ */
+export const GPS_STEP_MS = 5 * 60_000;
+
+/**
+ * Whether a new position mark has passed since the last round that finished. Compared by
+ * mark, not by time elapsed: the stream wakes a little late every minute, and waiting out a
+ * full five minutes from a late round would slip further behind the clock each time.
+ */
+export function positionsDue(lastRoundMs: number, nowMs: number, stepMs = GPS_STEP_MS): boolean {
+  return Math.floor(nowMs / stepMs) > Math.floor(lastRoundMs / stepMs);
+}
+
 /** How far back a position top-up fills, at most: a laptop asleep for a week gets a day. */
 const MAX_BACKFILL_MS = 24 * 3_600_000;
 /** A logger silent for longer than this is offline, and an offline machine does not move. */
@@ -345,7 +362,10 @@ export async function topUpDemoPositions(
     const centre = demoSiteCentre(machine.plantCode ?? `machine:${machine.externalId}`);
     positions[machine.externalId] = await withTenantId(ds, opts.tenantId, async (m) => {
       const last = await telemetry.newestReadingAt(m, opts.tenantId, machine.imei, { signals: ['latitude'], notAfter: new Date(nowMs) });
-      const from = last ? Math.max(new Date(last).getTime() + opts.stepMs, nowMs - MAX_BACKFILL_MS) : nowMs;
+      // On the step's own marks, whatever the last one was on: positions written at an
+      // older, shorter cadence must not set every later one off the mark.
+      const next = last ? (Math.floor(new Date(last).getTime() / opts.stepMs) + 1) * opts.stepMs : nowMs;
+      const from = Math.max(next, nowMs - MAX_BACKFILL_MS);
       const times: number[] = [];
       for (let t = from; t <= nowMs; t += opts.stepMs) times.push(t);
       if (!times.length) return 0;

@@ -454,7 +454,7 @@ export class GriddbTelemetryStore implements TelemetryStore {
     const { notAfter } = opts;
     const found = await this.each([...bySeries(months).values()], async (list) => {
       // Nothing after `notAfter`: the catalog's last_at is the answer, as above, and GridDB
-      // need not be asked. The demo's positions ask this of every signal every minute (D69).
+      // need not be asked. The demo's positions ask this of every signal every round (D69).
       const last = new Date(most(list.map((mo) => mo.last_at.getTime())));
       return last <= notAfter ? last : (await this.newestIn(list, new Date(0), notAfter))?.at;
     });
